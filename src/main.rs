@@ -31,6 +31,13 @@ enum Command {
         /// Skip cache and force recolor
         #[arg(long)]
         no_cache: bool,
+        /// Also write the recolored wallpaper into this directory
+        /// (as <name>-spraypaint.<ext>), e.g. Noctalia's wallpaper folder
+        #[arg(long)]
+        output_dir: Option<String>,
+        /// Do not set the wallpaper after recoloring, only write the file
+        #[arg(long)]
+        no_apply: bool,
     },
     /// Watch for noctalia theme changes and automatically recolor wallpaper
     Watch {
@@ -106,7 +113,15 @@ fn main() -> Result<(), String> {
             wallpaper,
             verbose,
             no_cache,
-        } => commands::run::run(wallpaper.as_deref(), verbose, no_cache),
+            output_dir,
+            no_apply,
+        } => commands::run::run(
+            wallpaper.as_deref(),
+            verbose,
+            no_cache,
+            output_dir.as_deref(),
+            no_apply,
+        ),
         Command::Watch { wallpaper } => commands::watch::watch(wallpaper.as_deref()),
         Command::Icons { sub } => match sub {
             IconsSubcommand::Recolor { verbose, ref theme } => {
