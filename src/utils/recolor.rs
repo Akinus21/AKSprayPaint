@@ -4,8 +4,21 @@ use quantette::{PaletteSize, Pipeline, QuantizeMethod};
 
 use akspraypaint::NoctaliaTheme;
 
-const SHARPNESS: f32 = 8.0;
+/// How sharply the hue/chroma delta field follows the nearest anchor.
+/// Kept low (2.0) so the field varies smoothly across color space and
+/// gradients stay gradients. The previous absolute-mapping code used 8.0,
+/// which collapsed the weights onto the single nearest anchor and
+/// posterized smooth tonal ramps into bands.
+const DELTA_SHARPNESS: f32 = 2.0;
 const EPSILON: f32 = 1e-6;
+
+/// Chroma floor used when forming per-anchor chroma ratios, so a
+/// near-neutral source anchor paired with a chromatic target (or the
+/// reverse) cannot produce an explosive or vanishing ratio.
+const CHROMA_FLOOR: f32 = 0.02;
+const MIN_CHROMA_SCALE: f32 = 0.2;
+const MAX_CHROMA_SCALE: f32 = 3.0;
+const MAX_CHROMA: f32 = 0.4;
 
 pub fn recolor_wallpaper(input: &RgbImage, theme: &NoctaliaTheme, verbose: bool) -> RgbImage {
     let mappings = match extract_wallpaper_theme(input, theme) {
@@ -405,43 +418,135 @@ fn extract_quantette_palette(input: &RgbImage, num_colors: usize) -> Vec<Oklch<f
         .collect()
 }
 
-const SATURATION_BOOST: f32 = 1.5;
-const MAX_CHROMA: f32 = 0.4;
-
+/// Transfer one pixel through the anchor mappings.
+///
+/// This is a *relative* (delta) transfer, not an absolute reassignment —
+/// the distinction is the whole point. The anchors describe how the
+/// source palette should move to become the theme palette; each pixel
+/// keeps its own tonal value and is moved by the anchors' blended
+/// delta:
+///
+/// - **Lightness is carried through untouched** (`out.l == orig.l`).
+///   The source image's tonal structure — shadow detail, highlight
+///   roll-off, brightness relationships — survives by construction.
+///   (The old code recomputed lightness from the target anchors,
+///   `tgt.l * (orig.l / src.l)` clamped to [0.5, 2.0]×, which reassigned
+///   brightness from the palette: dark textures collapsed onto the
+///   surface anchor, highlights blew out, and an already-on-palette
+///   image came back visibly re-graded.)
+/// - **Hue is rotated** by the circular weighted mean of the anchors'
+///   signed hue deltas, so hue *relationships* inside the image are
+///   preserved while the palette as a whole turns toward the theme.
+/// - **Chroma is scaled** by the weighted geometric mean of the anchors'
+///   chroma ratios (damped near neutral), so a pixel's own saturation
+///   relationships survive: neutrals stay near-neutral, saturated
+///   colors stay saturated, nothing is forced to an anchor's chroma.
+///
+/// Because the deltas are blended with a low-sharpness inverse-distance
+/// field, the transfer is a smooth function of the input color: smooth
+/// gradients map to smooth gradients, with no per-anchor snapping. And
+/// when the source palette already matches the theme, every delta is
+/// ~0 and the transfer is near-identity, as it should be.
+///
+/// The result is gamut-clamped by reducing chroma (never by clipping
+/// RGB channels, which is what used to blow out the metallic highlights).
 fn transfer_pixel(orig: Oklch<f32>, mappings: &[(Oklch<f32>, Oklch<f32>)]) -> Rgb<u8> {
     let mut total_w = 0.0f32;
-    let mut out_l = 0.0f32;
-    let mut out_a = 0.0f32;
-    let mut out_b = 0.0f32;
+    let mut hue_x = 0.0f32;
+    let mut hue_y = 0.0f32;
+    let mut log_chroma_scale = 0.0f32;
 
     for (src, tgt) in mappings {
         let dist = oklch_dist(&orig, src).max(EPSILON);
-        let w = 1.0 / dist.powf(SHARPNESS);
-
-        let l_ratio = if src.l > 0.01 {
-            (orig.l / src.l).clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
-        let mapped_l = (tgt.l * l_ratio).clamp(0.0, 1.0);
-
-        let boosted_chroma = tgt.chroma * SATURATION_BOOST;
-        let (ta, tb) = hue_to_ab(boosted_chroma.min(MAX_CHROMA), tgt.hue);
-        out_l += w * mapped_l;
-        out_a += w * ta;
-        out_b += w * tb;
+        let w = 1.0 / dist.powf(DELTA_SHARPNESS);
         total_w += w;
+
+        let dh = signed_hue_delta_deg(src.hue, tgt.hue).to_radians();
+        hue_x += w * dh.cos();
+        hue_y += w * dh.sin();
+
+        let ratio = ((tgt.chroma + CHROMA_FLOOR) / (src.chroma + CHROMA_FLOOR))
+            .clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE);
+        log_chroma_scale += w * ratio.ln();
     }
 
-    let final_l = (out_l / total_w).clamp(0.0, 1.0);
-    let a = out_a / total_w;
-    let b = out_b / total_w;
-    let final_chroma = (a * a + b * b).sqrt().clamp(0.0, MAX_CHROMA);
-    oklch_to_rgb(&Oklch {
-        l: final_l,
-        chroma: final_chroma,
-        hue: OklabHue::from_degrees(b.atan2(a).to_degrees()),
-    })
+    if total_w <= 0.0 {
+        return oklch_to_rgb(&orig);
+    }
+
+    let hue_shift_deg = if hue_x * hue_x + hue_y * hue_y > EPSILON {
+        hue_y.atan2(hue_x).to_degrees()
+    } else {
+        0.0
+    };
+    let chroma_scale = (log_chroma_scale / total_w).exp();
+
+    let out = Oklch {
+        l: orig.l,
+        chroma: (orig.chroma * chroma_scale).min(MAX_CHROMA),
+        hue: OklabHue::from_degrees(orig.hue.into_positive_degrees() + hue_shift_deg),
+    };
+    oklch_to_rgb(&gamut_clamp(out))
+}
+
+/// Signed smallest rotation from hue `from` to hue `to`, in degrees,
+/// in (-180, 180].
+fn signed_hue_delta_deg(from: OklabHue<f32>, to: OklabHue<f32>) -> f32 {
+    let d = (to.into_positive_degrees() - from.into_positive_degrees()) % 360.0;
+    if d > 180.0 {
+        d - 360.0
+    } else if d < -180.0 {
+        d + 360.0
+    } else {
+        d
+    }
+}
+
+/// Oklch -> linear sRGB with the standard Oklab matrices, WITHOUT any
+/// clamping. This cannot go through the `palette` crate's conversion:
+/// palette 0.7 silently clamps negative linear channels to 0 in its
+/// Oklab -> LinSrgb conversion, so an out-of-gamut color "converts"
+/// to a different, brighter in-gamut color and any gamut test built on
+/// it reports a false pass. (That silent clamp was also one of the
+/// mechanisms behind the old pipeline's blown highlights.) The matrix
+/// constants below are the canonical ones, and they agree with
+/// palette's reverse (LinSrgb -> Oklab) direction, which does not
+/// clamp.
+fn oklch_to_lin_srgb(c: &Oklch<f32>) -> (f32, f32, f32) {
+    let (a, b) = hue_to_ab(c.chroma, c.hue);
+    let l_ = c.l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = c.l - 0.105_561_35 * a - 0.063_854_17 * b;
+    let s_ = c.l - 0.089_484_18 * a - 1.291_485_5 * b;
+    let (l, m, s) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+    (
+        4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_93 * s,
+        -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s,
+        -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    )
+}
+
+fn in_srgb_gamut(c: &Oklch<f32>) -> bool {
+    let (r, g, b) = oklch_to_lin_srgb(c);
+    [r, g, b].iter().all(|&v| (0.0..=1.0).contains(&v))
+}
+
+/// Reduce chroma until the color fits the sRGB gamut, keeping lightness
+/// and hue exact. Channel-wise clipping (the alternative) shifts hue and
+/// flattens highlight detail; chroma reduction does neither.
+fn gamut_clamp(c: Oklch<f32>) -> Oklch<f32> {
+    if in_srgb_gamut(&c) {
+        return c;
+    }
+    let (mut lo, mut hi) = (0.0f32, c.chroma);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if in_srgb_gamut(&Oklch { chroma: mid, ..c }) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Oklch { chroma: lo, ..c }
 }
 
 fn hue_to_ab(chroma: f32, hue: OklabHue<f32>) -> (f32, f32) {
@@ -505,5 +610,158 @@ mod tests {
             + (back[1] as i32 - orig[1] as i32).abs()
             + (back[2] as i32 - orig[2] as i32).abs();
         assert!(diff < 10, "roundtrip should be close, diff={}", diff);
+    }
+
+    /// A blue-ish source palette mapped onto the Purple Haze theme
+    /// slots — deliberately non-identity in lightness, hue, and chroma.
+    fn shifted_mappings() -> Vec<(Oklch<f32>, Oklch<f32>)> {
+        let pairs: [([u8; 3], [u8; 3]); 6] = [
+            ([64, 128, 255], [168, 224, 0]),    // primary -> lime
+            ([240, 240, 240], [12, 14, 0]),     // on_primary
+            ([30, 30, 36], [0, 0, 0]),          // surface
+            ([200, 200, 210], [173, 155, 187]), // on_surface
+            ([60, 50, 80], [31, 14, 43]),       // surface_variant
+            ([150, 140, 170], [152, 120, 192]), // on_surface_variant
+        ];
+        pairs
+            .iter()
+            .map(|(s, t)| (rgb_to_oklch(&Rgb(*s)), rgb_to_oklch(&Rgb(*t))))
+            .collect()
+    }
+
+    fn channel_diff(a: Rgb<u8>, b: Rgb<u8>) -> i32 {
+        (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum()
+    }
+
+    #[test]
+    fn identity_mappings_are_near_identity() {
+        // Source palette == target palette (an already-on-palette
+        // image): every delta is zero, so the transfer must not
+        // re-grade the image at all.
+        let theme = NoctaliaTheme {
+            primary: [168, 224, 0],
+            on_primary: [12, 14, 0],
+            surface: [0, 0, 0],
+            on_surface: [173, 155, 187],
+            surface_variant: [31, 14, 43],
+            on_surface_variant: [152, 120, 192],
+            error: [255, 60, 78],
+        };
+        let mappings: Vec<(Oklch<f32>, Oklch<f32>)> = theme
+            .palette()
+            .iter()
+            .map(|c| {
+                let o = rgb_to_oklch(&Rgb(*c));
+                (o, o)
+            })
+            .collect();
+        let pixels = [
+            [0, 0, 0],
+            [255, 255, 255],
+            [128, 128, 128],
+            [192, 192, 200], // silver
+            [168, 224, 0],   // lime inlay
+            [90, 40, 140],   // purple filigree
+            [40, 160, 60],   // green filigree
+            [200, 60, 40],
+            [30, 30, 34],
+        ];
+        for p in pixels {
+            let out = transfer_pixel(rgb_to_oklch(&Rgb(p)), &mappings);
+            assert!(
+                channel_diff(out, Rgb(p)) <= 6,
+                "identity transfer moved {:?} to {:?}",
+                p,
+                out.0
+            );
+        }
+    }
+
+    #[test]
+    fn lightness_is_never_reassigned() {
+        // The headline property: whatever the palette mapping does to
+        // hue and chroma, a pixel's own lightness comes through.
+        let mappings = shifted_mappings();
+        let pixels = [
+            [8, 8, 10],
+            [24, 22, 30],
+            [60, 58, 66],
+            [110, 108, 118],
+            [168, 224, 0],
+            [200, 200, 208],
+            [238, 240, 244],
+            [120, 40, 30],
+            [30, 90, 160],
+            [16, 120, 60],
+        ];
+        for p in pixels {
+            let orig = rgb_to_oklch(&Rgb(p));
+            let out = transfer_pixel(orig, &mappings);
+            let out_l = rgb_to_oklch(&out).l;
+            // Tolerance is u8 round-trip noise (worst on highly
+            // saturated colors), not slack for re-grading: the old
+            // absolute mapping moved lightness by 0.10+ on these.
+            assert!(
+                (out_l - orig.l).abs() <= 0.02,
+                "lightness moved for {:?}: {} -> {}",
+                p,
+                orig.l,
+                out_l
+            );
+        }
+    }
+
+    #[test]
+    fn gray_ramp_stays_smooth_and_monotonic() {
+        // A smooth ramp must not posterize: outputs stay monotonic in
+        // lightness and keep (nearly) all of their distinct steps.
+        let mappings = shifted_mappings();
+        let steps = 64;
+        let mut prev_l = -1.0f32;
+        let mut distinct = std::collections::HashSet::new();
+        for i in 0..steps {
+            let v = (i as f32 / (steps - 1) as f32 * 255.0).round() as u8;
+            let out = transfer_pixel(rgb_to_oklch(&Rgb([v, v, v])), &mappings);
+            let l = rgb_to_oklch(&out).l;
+            assert!(l >= prev_l - 0.005, "ramp not monotonic at step {}", i);
+            prev_l = l;
+            distinct.insert(out.0);
+        }
+        assert!(
+            distinct.len() >= steps - 4,
+            "ramp collapsed: only {} distinct outputs",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn gamut_check_sees_past_palette_clamping() {
+        // This color's true linear red is about -0.064: far out of
+        // gamut. palette's own conversion clamps that to 0 and would
+        // call it in-gamut; the clamp must not be fooled.
+        let c = Oklch {
+            l: 0.5035,
+            chroma: 0.1708,
+            hue: OklabHue::from_degrees(162.0),
+        };
+        assert!(!in_srgb_gamut(&c));
+        let clamped = gamut_clamp(c);
+        assert!(in_srgb_gamut(&clamped));
+        assert!(clamped.chroma < c.chroma);
+        assert!((clamped.l - c.l).abs() < 1e-6);
+    }
+
+    #[test]
+    fn anchor_pixel_adopts_target_hue_at_its_own_lightness() {
+        let mappings = shifted_mappings();
+        let (src, tgt) = mappings[0]; // blue primary -> lime primary
+        let out = transfer_pixel(src, &mappings);
+        let out_oklch = rgb_to_oklch(&out);
+        let dh = signed_hue_delta_deg(out_oklch.hue, tgt.hue).abs();
+        assert!(dh < 8.0, "hue should land on target, off by {} deg", dh);
+        assert!(
+            (out_oklch.l - src.l).abs() <= 0.01,
+            "anchor lightness must stay the source's, not the target's"
+        );
     }
 }

@@ -206,6 +206,9 @@ fn urlencoding(raw: &str) -> String {
 }
 
 pub fn set_wallpaper(path: &Path) -> Result<(), String> {
+    if try_set_noctalia(path) {
+        return Ok(());
+    }
     if try_set_swww(path) {
         return Ok(());
     }
@@ -213,6 +216,20 @@ pub fn set_wallpaper(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     try_set_feh(path)
+}
+
+/// Set the wallpaper through Noctalia itself. This is tried first,
+/// mirroring detect_wallpaper (which also prefers `noctalia msg`):
+/// on a Noctalia desktop none of the other backends exist — swww and
+/// swaybg aren't installed and feh is X11-only — so without this the
+/// apply step silently failed on exactly the desktops this tool is
+/// built for, even when everything upstream of it worked.
+fn try_set_noctalia(path: &Path) -> bool {
+    Command::new("noctalia")
+        .args(["msg", "wallpaper-set", &path.to_string_lossy()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn try_set_swww(path: &Path) -> bool {
