@@ -15,8 +15,7 @@ pub fn output_file_path(dir: &Path, wp_path: &Path) -> PathBuf {
 }
 
 fn write_output_copy(cached: &Path, dir: &Path, wp_path: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create output dir: {}", e))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("failed to create output dir: {}", e))?;
     let out = output_file_path(dir, wp_path);
     std::fs::copy(cached, &out)
         .map_err(|e| format!("failed to write recolored wallpaper: {}", e))?;
