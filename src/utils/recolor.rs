@@ -6,7 +6,16 @@
 //!    is clustered in Oklab (weighted k-means over a quantized color
 //!    histogram of a downscaled copy), giving its own dominant colors
 //!    with weights — its darks, lights, neutrals, and saturated accents
-//!    as they actually are, not a scheme generated from it.
+//!    as they actually are, not a scheme generated from it. Neutral
+//!    and chromatic colors are clustered *separately*, with the
+//!    cluster budget split by the square root of each group's pixel
+//!    share: neutrals vary along essentially one axis (lightness) and
+//!    need few centers, while a single mass-weighted clustering spends
+//!    nearly the whole palette re-describing the dominant background
+//!    shades and leaves the image's actual scheme colors — often a
+//!    small share of pixels, in thin features a 256px extraction
+//!    averages into the ground — with coarse, muted centroids that
+//!    represent nothing in the image faithfully.
 //! 2. **Pair each source color with a theme color by role.** Cost is
 //!    dominated by lightness (darkest source colors take the theme's
 //!    dark/background colors, lightest take its light/foreground
@@ -21,31 +30,41 @@
 //!    scheme colors find their near-identical slot and stay; foreign
 //!    ones are moved into the theme's register.
 //! 3. **Relight the paired theme color to the source color's
-//!    lightness**, along the theme color's own hue. The anchor target
-//!    is a genuine theme color — the recolor actually arrives at the
-//!    theme's hues — but at the source's tonal position, so the
-//!    palette swap cannot re-grade the image. The target's chroma is
-//!    adopted bounded relative to the source's own chroma (a muted
-//!    source paired with a vivid slot cannot explode in saturation,
-//!    nor a vivid source vanish into a muted one), then reduced to
-//!    fit the sRGB gamut.
+//!    lightness**, along the theme color's own hue, with the theme
+//!    color's own chroma (reduced only to fit the sRGB gamut at that
+//!    lightness). The anchor target is a genuine theme color — hue
+//!    *and* saturation register are the theme's — but at the source's
+//!    tonal position, so the palette swap cannot re-grade the image.
 //! 4. **Remap every pixel through the anchors continuously.** Each
-//!    pixel is displaced by the distance-weighted blend of the
-//!    anchors' (target − source) deltas in Oklab. A pixel sitting on
-//!    an anchor takes that anchor's full displacement — its region
-//!    becomes the theme color outright — while its offset from the
-//!    anchor (its shading, texture, and gradient position within the
-//!    region) is preserved exactly. The field is smooth, so gradients
-//!    stay gradients: no nearest-anchor snapping, no banding.
+//!    anchor defines a full local transform of color space: lightness
+//!    carried unchanged, and the pixel's chroma-plane offset from the
+//!    anchor rotated by the anchor's hue change and scaled by the
+//!    anchor's chroma ratio — so a pixel in a cluster's territory
+//!    doesn't just move *toward* the theme color, it is re-expressed
+//!    in the theme color's register: its shading and texture (its
+//!    offset from the anchor) survive, recolored. A pixel is mapped
+//!    by the responsibility-weighted blend of the anchors' candidate
+//!    colors — every candidate is a complete recolor of the pixel, so
+//!    the blend cannot dilute toward "barely moved" the way an
+//!    average of displacements can (a near-zero delta from an
+//!    unrelated background anchor no longer cancels a real move).
+//!    The blend is smooth, so gradients stay gradients: no
+//!    nearest-anchor snapping, no banding.
 //! 5. **Extremes are pinned.** Synthetic black→black and white→white
 //!    anchors keep near-black near-black and near-white near-white,
 //!    whatever the theme's darkest and lightest slots are.
 //!
-//! Two failure modes this design replaces: absolute anchor mapping
+//! Failure modes this design replaces: absolute anchor mapping
 //! (v0.0.139) reassigned each pixel's lightness *from the palette*,
 //! crushing shadow texture and blowing highlights; the delta transfer
 //! that followed it (v0.0.140) preserved lightness by barely moving
-//! hue at all — a tint, not a recolor. Here the colors fully change
+//! hue at all — a tint, not a recolor. v0.0.141–0.0.142 paired the
+//! right slots but still read as a tint on real wallpapers: extraction
+//! averaged thin saturated features into muted centroids, target
+//! chroma was clamped to a ratio of the *source's* chroma so the
+//! theme's saturation register was never adopted, and the blended
+//! displacement field averaged each real move against near-zero
+//! deltas from the background anchors. Here the colors fully change
 //! *and* the lightness structure survives, because what is preserved
 //! is each pixel's position within its region, not a frozen hue or a
 //! palette-imposed brightness.
@@ -60,10 +79,21 @@ use palette::{FromColor, IntoColor, Oklab, OklabHue, Oklch, Srgb};
 use akspraypaint::NoctaliaTheme;
 
 /// Number of dominant colors extracted from the source image.
-const PALETTE_COLORS: usize = 14;
+const PALETTE_COLORS: usize = 16;
 /// Extraction works on a copy downscaled to at most this many pixels
-/// on its long edge — clustering does not need full resolution.
-const EXTRACT_MAX_DIM: u32 = 256;
+/// on its long edge — clustering does not need full resolution. Kept
+/// high enough that thin saturated features (engraved strokes, wires,
+/// stems) survive the downscale as colors of their own instead of
+/// being averaged into the ground behind them.
+const EXTRACT_MAX_DIM: u32 = 512;
+/// Histogram bins below this chroma are clustered as neutrals,
+/// separately from the chromatic bins (see the module docs, step 1).
+const NEUTRAL_SPLIT_CHROMA: f32 = 0.025;
+/// The chromatic group always gets at least this many centers when it
+/// holds at least MIN_CHROMATIC_SHARE of the image — a small vivid
+/// logo on a neutral field is still the image's scheme.
+const MIN_CHROMATIC_CLUSTERS: usize = 3;
+const MIN_CHROMATIC_SHARE: f32 = 0.001;
 /// Oklab histogram quantization for clustering (bins per unit).
 const HISTOGRAM_BIN_SCALE: f32 = 48.0;
 const KMEANS_MAX_ITERS: usize = 100;
@@ -91,15 +121,18 @@ const COST_W_LIGHTNESS: f32 = 1.0;
 const COST_W_CHROMA: f32 = 0.5;
 const COST_W_HUE: f32 = 0.3;
 
-/// Bounds on how far a target anchor's chroma may move relative to
-/// the source anchor's own chroma: out_chroma is clamped into
-/// [RATIO_MIN * src - MIN_SLACK, RATIO_MAX * src + SLACK].
-const CHROMA_RATIO_MAX: f32 = 1.6;
-const CHROMA_RATIO_SLACK: f32 = 0.015;
-const CHROMA_RATIO_MIN: f32 = 0.55;
-const CHROMA_RATIO_MIN_SLACK: f32 = 0.01;
+/// Bounds on the chroma *scale* an anchor's local transform may
+/// apply to a pixel's offset from the anchor (target chroma / source
+/// chroma). The anchor itself always adopts the theme's chroma
+/// exactly; the scale only shapes how pixels *around* the anchor are
+/// re-expressed, and the bounds keep a near-neutral centroid paired
+/// with a vivid slot from multiplying a pixel's small chroma offset
+/// into noise (or a vivid centroid paired with a muted slot from
+/// flattening real variation to nothing).
+const CHROMA_SCALE_MIN: f32 = 0.2;
+const CHROMA_SCALE_MAX: f32 = 5.0;
 
-/// Displacement field shape: weight = 1 / (dist² + FIELD_RADIUS²)^SHARPNESS.
+/// Responsibility field shape: weight = 1 / (dist² + FIELD_RADIUS²)^SHARPNESS.
 const FIELD_RADIUS: f32 = 0.04;
 const FIELD_SHARPNESS: f32 = 2.0;
 
@@ -195,8 +228,73 @@ fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
     let wts: Vec<f64> = bins.values().map(|&(_, _, _, n)| n as f64).collect();
     let total: f64 = wts.iter().sum();
 
-    let k = PALETTE_COLORS.min(pts.len());
-    let mut rng = Rng(0x853c_49e6_748f_ea9b);
+    // Split the histogram into neutrals and chromatics and cluster
+    // each group on its own budget. A single mass-weighted clustering
+    // spends its centers where the pixels are — on a photographic or
+    // illustrated wallpaper that is the background, described several
+    // times over at slightly different shades — and the colors the
+    // recolor exists to move end up as one or two averaged centroids.
+    // Neutrals vary along lightness alone and need few centers;
+    // chromatic colors vary in three dimensions and get the rest.
+    // Budgets split by the square root of pixel share (a compromise
+    // between pure mass proportionality, which starves the scheme
+    // colors, and an even split, which would waste half the palette
+    // re-describing a near-uniform ground).
+    let chroma_of = |p: &Oklab<f32>| (p.a * p.a + p.b * p.b).sqrt();
+    let (mut n_pts, mut n_wts, mut c_pts, mut c_wts) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (p, w) in pts.iter().zip(&wts) {
+        if chroma_of(p) < NEUTRAL_SPLIT_CHROMA {
+            n_pts.push(*p);
+            n_wts.push(*w);
+        } else {
+            c_pts.push(*p);
+            c_wts.push(*w);
+        }
+    }
+    let n_share = n_wts.iter().sum::<f64>() / total;
+    let c_share = 1.0 - n_share;
+
+    let (k_n, k_c) = if c_pts.is_empty() {
+        (PALETTE_COLORS, 0)
+    } else if n_pts.is_empty() {
+        (0, PALETTE_COLORS)
+    } else {
+        let kc = (PALETTE_COLORS as f64 * c_share.sqrt() / (c_share.sqrt() + n_share.sqrt()))
+            .round() as usize;
+        let kc = if c_share >= MIN_CHROMATIC_SHARE as f64 {
+            kc.clamp(MIN_CHROMATIC_CLUSTERS, PALETTE_COLORS - 2)
+        } else {
+            kc.min(PALETTE_COLORS - 2)
+        };
+        (PALETTE_COLORS - kc, kc)
+    };
+
+    let mut palette: Vec<PaletteColor> = Vec::new();
+    for (lab, w) in cluster_group(&n_pts, &n_wts, k_n, 0x853c_49e6_748f_ea9b) {
+        palette.push(PaletteColor {
+            lab,
+            weight: (w / total) as f32,
+        });
+    }
+    for (lab, w) in cluster_group(&c_pts, &c_wts, k_c, 0x9e37_79b9_7f4a_7c15) {
+        palette.push(PaletteColor {
+            lab,
+            weight: (w / total) as f32,
+        });
+    }
+    palette.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap());
+    palette
+}
+
+/// Weighted k-means (k-means++ seeding + Lloyd's iterations) over one
+/// group of histogram bins. Returns (center, raw bin weight) pairs.
+fn cluster_group(pts: &[Oklab<f32>], wts: &[f64], k: usize, seed: u64) -> Vec<(Oklab<f32>, f64)> {
+    let k = k.min(pts.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut rng = Rng(seed);
 
     // k-means++ seeding, weighted by bin counts.
     let pick_weighted = |rng: &mut Rng, weights: &[f64]| -> usize {
@@ -212,14 +310,14 @@ fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
     };
 
     let mut centers: Vec<Oklab<f32>> = Vec::with_capacity(k);
-    let first = pick_weighted(&mut rng, &wts);
+    let first = pick_weighted(&mut rng, wts);
     centers.push(pts[first]);
     let mut d2: Vec<f64> = pts
         .iter()
         .map(|p| oklab_dist2(p, &pts[first]) as f64)
         .collect();
     while centers.len() < k {
-        let probs: Vec<f64> = d2.iter().zip(&wts).map(|(d, w)| d * w).collect();
+        let probs: Vec<f64> = d2.iter().zip(wts).map(|(d, w)| d * w).collect();
         if probs.iter().sum::<f64>() <= 0.0 {
             break;
         }
@@ -234,7 +332,7 @@ fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
     let mut cluster_weight = vec![0f64; centers.len()];
     for _ in 0..KMEANS_MAX_ITERS {
         let mut sums = vec![(0f64, 0f64, 0f64, 0f64); centers.len()];
-        for (p, w) in pts.iter().zip(&wts) {
+        for (p, w) in pts.iter().zip(wts) {
             let mut best = 0usize;
             let mut best_d = f32::MAX;
             for (j, c) in centers.iter().enumerate() {
@@ -268,17 +366,12 @@ fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
         }
     }
 
-    let mut palette: Vec<PaletteColor> = centers
+    centers
         .into_iter()
         .zip(&cluster_weight)
         .filter(|&(_, &w)| w > 0.0)
-        .map(|(lab, &w)| PaletteColor {
-            lab,
-            weight: (w / total) as f32,
-        })
-        .collect();
-    palette.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap());
-    palette
+        .map(|(lab, &w)| (lab, w))
+        .collect()
 }
 
 fn oklab_dist2(a: &Oklab<f32>, b: &Oklab<f32>) -> f32 {
@@ -352,29 +445,77 @@ fn pair_target(src: &Oklch<f32>, targets: &[(&'static str, Oklch<f32>)]) -> usiz
 }
 
 /// Move a theme color to the source anchor's lightness, along the
-/// theme color's own hue: the anchor target is the theme color itself,
-/// at the source's tonal position. Chroma is the target's, bounded
-/// relative to the source's own chroma, then gamut-fitted.
+/// theme color's own hue, with the theme color's own chroma: the
+/// anchor target is the theme color itself — its hue and its
+/// saturation register — at the source's tonal position. Chroma is
+/// reduced only by the gamut fit at that lightness. (Bounding the
+/// target's chroma by a ratio of the source's, as v0.0.141–0.0.142
+/// did, meant the theme's register was never adopted: measured on a
+/// live render, whole color populations kept their source chroma to
+/// within ±0.005 while their hues moved partway — a tint.)
 fn relight_target(tgt: &Oklch<f32>, src: &PaletteColor) -> Oklab<f32> {
     let src_lch = Oklch::from_color(src.lab);
-    let hi = CHROMA_RATIO_MAX * src_lch.chroma + CHROMA_RATIO_SLACK;
-    let lo = (CHROMA_RATIO_MIN * src_lch.chroma - CHROMA_RATIO_MIN_SLACK).max(0.0);
-    let chroma = tgt.chroma.clamp(lo, hi);
     let fitted = gamut_clamp(Oklch {
         l: src_lch.l,
-        chroma,
+        chroma: tgt.chroma,
         hue: tgt.hue,
     });
     Oklab::from_color(fitted)
 }
 
-fn build_anchors(
-    clusters: &[PaletteColor],
-    theme: &NoctaliaTheme,
-    verbose: bool,
-) -> Vec<(Oklab<f32>, Oklab<f32>)> {
+/// One palette anchor: a source cluster color, the theme color it
+/// maps to, and the local chroma-plane transform that re-expresses
+/// pixels around the source in the target's register.
+///
+/// `rot` is (scale·cos Δhue, scale·sin Δhue) for the rotation+scale
+/// applied to a pixel's (a, b) offset from the source. It is `None`
+/// when either side is near-neutral — hue is meaningless at the
+/// neutral axis, so those anchors translate only.
+#[derive(Debug, Clone, Copy)]
+struct Anchor {
+    src: Oklab<f32>,
+    tgt: Oklab<f32>,
+    rot: Option<(f32, f32)>,
+}
+
+impl Anchor {
+    fn new(src: Oklab<f32>, tgt: Oklab<f32>) -> Anchor {
+        let s = Oklch::from_color(src);
+        let t = Oklch::from_color(tgt);
+        let rot = if s.chroma >= NEUTRAL_SOURCE_CHROMA && t.chroma >= NEUTRAL_SOURCE_CHROMA {
+            let scale = (t.chroma / s.chroma).clamp(CHROMA_SCALE_MIN, CHROMA_SCALE_MAX);
+            let dtheta = (t.hue - s.hue).into_radians();
+            Some((scale * dtheta.cos(), scale * dtheta.sin()))
+        } else {
+            None
+        };
+        Anchor { src, tgt, rot }
+    }
+
+    /// This anchor's full recolor of one pixel: the target, plus the
+    /// pixel's offset from the source re-expressed in the target's
+    /// register (lightness offset carried; chroma-plane offset
+    /// rotated and scaled). A pixel sitting on the source maps to
+    /// the target exactly.
+    fn candidate(&self, p: &Oklab<f32>) -> Oklab<f32> {
+        let dl = p.l - self.src.l;
+        let da = p.a - self.src.a;
+        let db = p.b - self.src.b;
+        let (oa, ob) = match self.rot {
+            Some((sc, ss)) => (sc * da - ss * db, ss * da + sc * db),
+            None => (da, db),
+        };
+        Oklab {
+            l: self.tgt.l + dl,
+            a: self.tgt.a + oa,
+            b: self.tgt.b + ob,
+        }
+    }
+}
+
+fn build_anchors(clusters: &[PaletteColor], theme: &NoctaliaTheme, verbose: bool) -> Vec<Anchor> {
     let targets = theme_targets(theme);
-    let mut anchors: Vec<(Oklab<f32>, Oklab<f32>)> = Vec::with_capacity(clusters.len() + 2);
+    let mut anchors: Vec<Anchor> = Vec::with_capacity(clusters.len() + 2);
 
     for cluster in clusters {
         let src_lch = Oklch::from_color(cluster.lab);
@@ -397,7 +538,7 @@ fn build_anchors(
                 Oklch::from_color(target).hue.into_positive_degrees(),
             );
         }
-        anchors.push((cluster.lab, target));
+        anchors.push(Anchor::new(cluster.lab, target));
     }
 
     // Pin the extremes: black stays black, white stays white.
@@ -411,8 +552,8 @@ fn build_anchors(
         a: 0.0,
         b: 0.0,
     };
-    anchors.push((black, black));
-    anchors.push((white, white));
+    anchors.push(Anchor::new(black, black));
+    anchors.push(Anchor::new(white, white));
     anchors
 }
 
@@ -420,24 +561,29 @@ fn build_anchors(
 // Transfer
 // ---------------------------------------------------------------------------
 
-/// Displace one pixel by the anchors' blended (target − source) delta
-/// in Oklab. The pixel's offset from its local anchor blend — its
-/// shading and texture within the region — is preserved; the region's
-/// base color becomes the theme color. The field is a smooth rational
-/// function of the input color, so gradients map to gradients.
-fn transfer_pixel(orig: Oklab<f32>, anchors: &[(Oklab<f32>, Oklab<f32>)]) -> Rgb<u8> {
+/// Map one pixel through the anchors: the responsibility-weighted
+/// blend of the anchors' candidate colors, responsibilities from a
+/// smooth rational kernel over Oklab distance to each anchor's
+/// source. Every candidate is a complete recolor of the pixel under
+/// one anchor's transform, so the blend interpolates between full
+/// recolors — it cannot average a real move away against another
+/// anchor's near-zero displacement, the dilution that made the old
+/// delta field read as a tint. The blend is smooth in the input
+/// color, so gradients map to gradients.
+fn transfer_pixel(orig: Oklab<f32>, anchors: &[Anchor]) -> Rgb<u8> {
     let mut total_w = 0.0f32;
-    let mut dl = 0.0f32;
-    let mut da = 0.0f32;
-    let mut db = 0.0f32;
+    let mut l = 0.0f32;
+    let mut a = 0.0f32;
+    let mut b = 0.0f32;
 
-    for (src, tgt) in anchors {
-        let d2 = oklab_dist2(&orig, src);
+    for anchor in anchors {
+        let d2 = oklab_dist2(&orig, &anchor.src);
         let w = 1.0 / (d2 + FIELD_RADIUS * FIELD_RADIUS).powf(FIELD_SHARPNESS);
+        let cand = anchor.candidate(&orig);
         total_w += w;
-        dl += w * (tgt.l - src.l);
-        da += w * (tgt.a - src.a);
-        db += w * (tgt.b - src.b);
+        l += w * cand.l;
+        a += w * cand.a;
+        b += w * cand.b;
     }
 
     if total_w <= EPSILON {
@@ -445,9 +591,9 @@ fn transfer_pixel(orig: Oklab<f32>, anchors: &[(Oklab<f32>, Oklab<f32>)]) -> Rgb
     }
 
     let out = Oklab {
-        l: orig.l + dl / total_w,
-        a: orig.a + da / total_w,
-        b: orig.b + db / total_w,
+        l: l / total_w,
+        a: a / total_w,
+        b: b / total_w,
     };
     oklch_to_rgb(&gamut_clamp(Oklch::from_color(out)))
 }
@@ -827,30 +973,125 @@ mod tests {
         );
     }
 
+    /// Gruvbox (dark), the palette Noctalia serves on Gabriel's
+    /// desktop — warm, muted, earthy; its chromatic slots are a
+    /// bright green primary and a vivid red error.
+    fn gruvbox() -> NoctaliaTheme {
+        NoctaliaTheme {
+            primary: [184, 187, 38],
+            on_primary: [40, 40, 40],
+            surface: [0, 0, 0],
+            on_surface: [251, 241, 199],
+            surface_variant: [25, 22, 21],
+            on_surface_variant: [235, 219, 178],
+            error: [251, 73, 52],
+        }
+    }
+
     #[test]
-    fn muted_source_chroma_stays_bounded() {
-        // Skin-tone-like muted warm color taken to Purple Haze, whose
-        // only warm slot is the vivid error red. The pixel must adopt
-        // the warm hue family without its chroma exploding to the
-        // slot's full saturation.
+    fn muted_source_adopts_theme_register() {
+        // Skin-tone-like muted warm color taken to Purple Haze. By
+        // role (lightness first) it pairs with the theme's light
+        // muted foreground, on_surface — a lavender-gray. The recolor
+        // must genuinely adopt that theme color — its hue *and* its
+        // muted saturation register — not keep the source's warm hue
+        // and chroma with a nudge (the v0.0.141–0.0.142 chroma ratio
+        // clamp did exactly that, and read as a tint). Adoption cuts
+        // both ways: a vivid slot saturates a muted source, a muted
+        // slot desaturates it. Lightness still holds.
         let skin = Rgb([198, 144, 112]);
         let img = block_image(&[skin.0], 24);
         let out = recolor_wallpaper(&img, &purple_haze(), false);
         let got = rgb_to_oklch(&center_pixel(&out, 0, 24));
         let orig = rgb_to_oklch(&skin);
+        let slot = rgb_to_oklch(&Rgb(purple_haze().on_surface));
         assert!(
-            got.chroma <= CHROMA_RATIO_MAX * orig.chroma + CHROMA_RATIO_SLACK + 0.02,
-            "chroma exploded: {} -> {}",
-            orig.chroma,
-            got.chroma
+            hue_dist(got.hue, slot.hue) <= 20.0,
+            "hue did not adopt the theme slot: {:.0}° -> {:.0}° (slot {:.0}°)",
+            orig.hue.into_positive_degrees(),
+            got.hue.into_positive_degrees(),
+            slot.hue.into_positive_degrees()
         );
         assert!(
-            hue_dist(got.hue, orig.hue) > 4.0,
-            "hue should still move toward the theme: {:.0}° -> {:.0}°",
-            orig.hue.into_positive_degrees(),
-            got.hue.into_positive_degrees()
+            (got.chroma - slot.chroma).abs() <= 0.025 && got.chroma < orig.chroma - 0.01,
+            "chroma did not adopt the theme register: {} -> {} (slot {})",
+            orig.chroma,
+            got.chroma,
+            slot.chroma
         );
         assert!((got.l - orig.l).abs() <= 0.03);
+    }
+
+    #[test]
+    fn emblem_colors_adopt_gruvbox() {
+        // Gabriel's live case (Dec 23, 2026): the emblem under
+        // Gruvbox. In v0.0.142 the purple population's mean hue moved
+        // 306° -> 341° at unchanged chroma — neither the source nor
+        // any Gruvbox color — and the green moved 125° -> 101°,
+        // still reading as the source green-gold. Both dominant
+        // foreign colors must land ON the theme's chromatic slots:
+        // the dark filigree colors on the error register (the only
+        // chromatic slot at their lightness), the bright inlay on
+        // the primary green.
+        let theme = gruvbox();
+        let purple = Rgb([107, 63, 160]);
+        let green = Rgb([52, 84, 58]);
+        let lime = Rgb([168, 224, 0]);
+        let img = block_image(&[purple.0, green.0, lime.0], 24);
+        let out = recolor_wallpaper(&img, &theme, false);
+
+        let err = rgb_to_oklch(&Rgb(theme.error));
+        let prim = rgb_to_oklch(&Rgb(theme.primary));
+
+        let out_purple = rgb_to_oklch(&center_pixel(&out, 0, 24));
+        let in_purple = rgb_to_oklch(&purple);
+        assert!(
+            hue_dist(out_purple.hue, err.hue) <= 20.0,
+            "purple did not adopt the error register: {:.0}° -> {:.0}° (slot {:.0}°)",
+            in_purple.hue.into_positive_degrees(),
+            out_purple.hue.into_positive_degrees(),
+            err.hue.into_positive_degrees()
+        );
+        assert!(
+            out_purple.chroma >= 0.10,
+            "purple chroma not adopted: {} -> {}",
+            in_purple.chroma,
+            out_purple.chroma
+        );
+        assert!((out_purple.l - in_purple.l).abs() <= 0.03);
+
+        let out_green = rgb_to_oklch(&center_pixel(&out, 1, 24));
+        let in_green = rgb_to_oklch(&green);
+        assert!(
+            hue_dist(out_green.hue, err.hue) <= 20.0 || hue_dist(out_green.hue, prim.hue) <= 20.0,
+            "green did not adopt a Gruvbox slot: {:.0}° -> {:.0}°",
+            in_green.hue.into_positive_degrees(),
+            out_green.hue.into_positive_degrees()
+        );
+        assert!(
+            hue_dist(out_green.hue, in_green.hue) > 25.0,
+            "green barely moved: {:.0}° -> {:.0}°",
+            in_green.hue.into_positive_degrees(),
+            out_green.hue.into_positive_degrees()
+        );
+        assert!(
+            out_green.chroma >= 0.08,
+            "green chroma not adopted: {} -> {}",
+            in_green.chroma,
+            out_green.chroma
+        );
+        assert!((out_green.l - in_green.l).abs() <= 0.03);
+
+        let out_lime = rgb_to_oklch(&center_pixel(&out, 2, 24));
+        let in_lime = rgb_to_oklch(&lime);
+        assert!(
+            hue_dist(out_lime.hue, prim.hue) <= 15.0,
+            "inlay did not adopt the primary: {:.0}° -> {:.0}° (slot {:.0}°)",
+            in_lime.hue.into_positive_degrees(),
+            out_lime.hue.into_positive_degrees(),
+            prim.hue.into_positive_degrees()
+        );
+        assert!((out_lime.l - in_lime.l).abs() <= 0.03);
     }
 
     #[test]
