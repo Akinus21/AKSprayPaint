@@ -50,21 +50,27 @@
 //!    lightness). The anchor target is a genuine theme color — hue
 //!    *and* saturation register are the theme's — but at the source's
 //!    tonal position, so the palette swap cannot re-grade the image.
-//! 4. **Remap every pixel through the anchors continuously.** Each
-//!    anchor defines a full local transform of color space: lightness
-//!    carried unchanged, and the pixel's chroma-plane offset from the
-//!    anchor rotated by the anchor's hue change and scaled by the
-//!    anchor's chroma ratio — so a pixel in a cluster's territory
-//!    doesn't just move *toward* the theme color, it is re-expressed
-//!    in the theme color's register: its shading and texture (its
-//!    offset from the anchor) survive, recolored. A pixel is mapped
-//!    by the responsibility-weighted blend of the anchors' candidate
-//!    colors — every candidate is a complete recolor of the pixel, so
-//!    the blend cannot dilute toward "barely moved" the way an
-//!    average of displacements can (a near-zero delta from an
-//!    unrelated background anchor no longer cancels a real move).
-//!    The blend is smooth, so gradients stay gradients: no
-//!    nearest-anchor snapping, no banding.
+//! 4. **Remap every pixel through the anchors continuously.** A
+//!    pixel's rendered color *is* its anchor's target color — the
+//!    theme's hue and the theme's chroma — at the pixel's own
+//!    lightness. What survives of the pixel's own color is only a
+//!    residue: OFFSET_RESIDUE (a fifth) of its chroma-plane offset
+//!    from the anchor, rotated into the target's hue frame, which
+//!    carries the fine texture (engraving shading, skin modeling)
+//!    without carrying the source's color identity. A pixel is
+//!    mapped by the responsibility-weighted blend of the anchors'
+//!    candidate colors — every candidate is a complete recolor of
+//!    the pixel, so the blend interpolates between full recolors,
+//!    and its smoothness keeps gradients gradients: no
+//!    nearest-anchor snapping, no banding. (Carrying the offset at
+//!    full size, as v0.0.143–0.0.144 did, preserved each pixel's
+//!    chroma excess over its muted centroid and added it to the
+//!    target — populations kept the source's saturation register
+//!    and stopped halfway in hue; and the most saturated pixels,
+//!    whose nearest anchors are often near-neutral centroids,
+//!    received translation-only candidates that were near-identity.
+//!    Measured in the Phase 1 distributions of the Eldritch switch:
+//!    the fix is in the transfer, not the pairing.)
 //! 5. **Extremes are pinned.** Synthetic black→black and white→white
 //!    anchors keep near-black near-black and near-white near-white,
 //!    whatever the theme's darkest and lightest slots are.
@@ -174,16 +180,21 @@ fn slot_tier(name: &str) -> SlotTier {
     }
 }
 
-/// Bounds on the chroma *scale* an anchor's local transform may
-/// apply to a pixel's offset from the anchor (target chroma / source
-/// chroma). The anchor itself always adopts the theme's chroma
-/// exactly; the scale only shapes how pixels *around* the anchor are
-/// re-expressed, and the bounds keep a near-neutral centroid paired
-/// with a vivid slot from multiplying a pixel's small chroma offset
-/// into noise (or a vivid centroid paired with a muted slot from
-/// flattening real variation to nothing).
-const CHROMA_SCALE_MIN: f32 = 0.2;
-const CHROMA_SCALE_MAX: f32 = 5.0;
+/// The fraction of a pixel's chroma-plane offset from its anchor
+/// that survives the transfer, rotated into the target's hue frame.
+/// Everything else about the pixel's color is the target's: hue and
+/// chroma are adopted, not nudged toward. The residue exists only
+/// to keep intra-cluster variation — the fine chroma texture of an
+/// engraving, the modeling of a face — from flattening into a
+/// single flat color per cluster; at a fifth of its original size
+/// it reads as shading, not as the source color. (v0.0.143–0.0.144
+/// carried the offset at full size, scaled by the anchors' chroma
+/// ratio: measured on the Purple Haze -> Eldritch switch, the
+/// purple population's rendered chroma was the target's *plus* its
+/// own preserved excess — 0.056 against a 0.038 target — and its
+/// hue stopped halfway to the target. The centroid moved; the
+/// color didn't.)
+const OFFSET_RESIDUE: f32 = 0.2;
 
 /// Responsibility field shape: weight = 1 / (dist² + FIELD_RADIUS²)^SHARPNESS.
 const FIELD_RADIUS: f32 = 0.04;
@@ -556,14 +567,14 @@ fn relight_target(tgt: &Oklch<f32>, src: &PaletteColor) -> Oklab<f32> {
     Oklab::from_color(fitted)
 }
 
-/// One palette anchor: a source cluster color, the theme color it
-/// maps to, and the local chroma-plane transform that re-expresses
-/// pixels around the source in the target's register.
+/// One palette anchor: a source cluster color and the theme color
+/// it maps to.
 ///
-/// `rot` is (scale·cos Δhue, scale·sin Δhue) for the rotation+scale
-/// applied to a pixel's (a, b) offset from the source. It is `None`
-/// when either side is near-neutral — hue is meaningless at the
-/// neutral axis, so those anchors translate only.
+/// `rot` is the unit rotation (cos Δhue, sin Δhue) that carries a
+/// pixel's chroma-plane offset from the source into the target's
+/// hue frame. It is `None` when either side is near-neutral — hue
+/// is meaningless at the neutral axis, so those anchors pass the
+/// (residue-scaled) offset through unrotated.
 #[derive(Debug, Clone, Copy)]
 struct Anchor {
     src: Oklab<f32>,
@@ -576,27 +587,31 @@ impl Anchor {
         let s = Oklch::from_color(src);
         let t = Oklch::from_color(tgt);
         let rot = if s.chroma >= NEUTRAL_SOURCE_CHROMA && t.chroma >= NEUTRAL_SOURCE_CHROMA {
-            let scale = (t.chroma / s.chroma).clamp(CHROMA_SCALE_MIN, CHROMA_SCALE_MAX);
             let dtheta = (t.hue - s.hue).into_radians();
-            Some((scale * dtheta.cos(), scale * dtheta.sin()))
+            Some((dtheta.cos(), dtheta.sin()))
         } else {
             None
         };
         Anchor { src, tgt, rot }
     }
 
-    /// This anchor's full recolor of one pixel: the target, plus the
-    /// pixel's offset from the source re-expressed in the target's
-    /// register (lightness offset carried; chroma-plane offset
-    /// rotated and scaled). A pixel sitting on the source maps to
-    /// the target exactly.
+    /// This anchor's full recolor of one pixel: the target color
+    /// itself, at the pixel's lightness, plus OFFSET_RESIDUE of the
+    /// pixel's chroma-plane offset from the source, rotated into
+    /// the target's hue frame. The pixel's hue and chroma *are*
+    /// the target's; only a fifth of its variation around the
+    /// anchor survives, as texture. A pixel sitting on the source
+    /// maps to the target exactly.
     fn candidate(&self, p: &Oklab<f32>) -> Oklab<f32> {
         let dl = p.l - self.src.l;
         let da = p.a - self.src.a;
         let db = p.b - self.src.b;
         let (oa, ob) = match self.rot {
-            Some((sc, ss)) => (sc * da - ss * db, ss * da + sc * db),
-            None => (da, db),
+            Some((c, s)) => (
+                OFFSET_RESIDUE * (c * da - s * db),
+                OFFSET_RESIDUE * (s * da + c * db),
+            ),
+            None => (OFFSET_RESIDUE * da, OFFSET_RESIDUE * db),
         };
         Oklab {
             l: self.tgt.l + dl,
