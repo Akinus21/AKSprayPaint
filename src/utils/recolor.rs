@@ -16,19 +16,34 @@
 //!    small share of pixels, in thin features a 256px extraction
 //!    averages into the ground — with coarse, muted centroids that
 //!    represent nothing in the image faithfully.
-//! 2. **Pair each source color with a theme color by role.** Cost is
-//!    dominated by lightness (darkest source colors take the theme's
-//!    dark/background colors, lightest take its light/foreground
-//!    colors), with chroma difference next and hue proximity as the
-//!    tiebreak. Pairing is two-sided by chroma class: near-neutral
-//!    sources are only paired with the theme's own low-chroma colors,
-//!    so grays and silvers land on theme neutrals, never on a saturated
-//!    accent — and scheme (non-neutral) sources are only paired with
-//!    the theme's own scheme colors, never with a near-neutral text
-//!    slot whose hue is an accident of its tint. A dominant color is
-//!    therefore always carried to an actual theme color: native
-//!    scheme colors find their near-identical slot and stay; foreign
-//!    ones are moved into the theme's register.
+//! 2. **Assign each source color to a theme *slot* by role.** The
+//!    mapping is mediated by the scheme's named slots (primary,
+//!    surface, error, …), not by raw color distance: a source cluster
+//!    is assigned to the slot whose color *in the anchor theme* it
+//!    most closely aligns with, and the recolor paints it with the
+//!    *target* theme's color for that same slot. On a theme switch
+//!    the anchor is the outgoing theme and the target the incoming
+//!    one, so roles carry across the switch — a color that held the
+//!    primary role keeps it, in the new theme's primary. (For a cold
+//!    start the anchor and target are the same theme.) Assignment
+//!    cost is the role-ordered closeness of step 2's history:
+//!    lightness (structure) dominates, chroma difference is next, hue
+//!    proximity breaks ties. Assignment is two-sided by chroma class:
+//!    near-neutral sources are only assigned to the theme's own
+//!    low-chroma slots, so grays and silvers land on theme neutrals,
+//!    never on a saturated accent — and scheme (non-neutral) sources
+//!    are only assigned to slots with real chroma, never to a
+//!    near-neutral text slot whose hue is an accident of its tint.
+//!    And assignment respects *prominence correspondence*: a slot's
+//!    role has a prominence in the scheme (the primary and surface
+//!    families are major; secondary/tertiary are accents; the error
+//!    family is minor — it exists to signal errors, a rare accent),
+//!    and a minor slot may only ever receive a genuinely minor
+//!    picture color. A dominant picture color landing on error is
+//!    wrong no matter how close the raw distance is: under Gruvbox,
+//!    v0.0.143 painted the emblem's purple filigree — one of the
+//!    picture's major colors — with the theme's error red, simply
+//!    because error was the closest chromatic slot at its lightness.
 //! 3. **Relight the paired theme color to the source color's
 //!    lightness**, along the theme color's own hue, with the theme
 //!    color's own chroma (reduced only to fit the sRGB gamut at that
@@ -121,6 +136,44 @@ const COST_W_LIGHTNESS: f32 = 1.0;
 const COST_W_CHROMA: f32 = 0.5;
 const COST_W_HUE: f32 = 0.3;
 
+/// Prominence correspondence, the load-bearing constraint on slot
+/// assignment: a *minor* slot (the error family — a rare signal
+/// accent in a scheme) may only receive a genuinely minor picture
+/// color, one covering less than this share of the image. Major
+/// picture colors must land on major slots. 1% of pixels is the
+/// line: a color at or above it is a real participant in the
+/// picture's scheme (the emblem's filigree colors run 2–3% each);
+/// below it, a color is an accent detail of the kind error exists
+/// to express. The gate is one-directional: a minor picture color
+/// may still take a major slot when it aligns best there.
+const MINOR_SLOT_MAX_SHARE: f32 = 0.01;
+
+/// A slot's prominence in the scheme, from its role family. Major:
+/// the primary and surface families — the scheme's structural
+/// colors and main accent. Accent: the secondary and tertiary
+/// families. Minor: the error family. Defined by role name, so it
+/// holds for any scheme that names its slots the matugen way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotTier {
+    Major,
+    Accent,
+    Minor,
+}
+
+fn slot_tier(name: &str) -> SlotTier {
+    if name.starts_with("error") || name.starts_with("on_error") {
+        SlotTier::Minor
+    } else if name.starts_with("secondary")
+        || name.starts_with("tertiary")
+        || name.starts_with("on_secondary")
+        || name.starts_with("on_tertiary")
+    {
+        SlotTier::Accent
+    } else {
+        SlotTier::Major
+    }
+}
+
 /// Bounds on the chroma *scale* an anchor's local transform may
 /// apply to a pixel's offset from the anchor (target chroma / source
 /// chroma). The anchor itself always adopts the theme's chroma
@@ -139,14 +192,33 @@ const FIELD_SHARPNESS: f32 = 2.0;
 const EPSILON: f32 = 1e-6;
 
 #[derive(Debug, Clone, Copy)]
-struct PaletteColor {
-    lab: Oklab<f32>,
-    weight: f32,
+pub struct PaletteColor {
+    pub lab: Oklab<f32>,
+    pub weight: f32,
 }
 
+/// Recolor an image into a theme, assigning its colors to the
+/// theme's own slots (cold start: anchor and target are the same
+/// theme — see the module docs, step 2).
 pub fn recolor_wallpaper(input: &RgbImage, theme: &NoctaliaTheme, verbose: bool) -> RgbImage {
     let clusters = extract_source_palette(input);
-    let anchors = build_anchors(&clusters, theme, verbose);
+    let assignments = assign_slots(&clusters, theme);
+    recolor_with_assignments(input, &clusters, &assignments, theme, verbose)
+}
+
+/// Recolor an image whose clusters were assigned to slots against
+/// an *anchor* theme, painting each cluster with the *target*
+/// theme's color for its assigned slot. This is Gabriel's switch
+/// step: extract, map to the (outgoing) theme's slots, map the new
+/// theme's colors to the same slots, recolor in the same places.
+pub fn recolor_with_assignments(
+    input: &RgbImage,
+    clusters: &[PaletteColor],
+    assignments: &[String],
+    target: &NoctaliaTheme,
+    verbose: bool,
+) -> RgbImage {
+    let anchors = build_anchors(clusters, assignments, target, verbose);
 
     let (width, height) = input.dimensions();
     let mut output = RgbImage::new(width, height);
@@ -182,7 +254,7 @@ impl Rng {
     }
 }
 
-fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
+pub fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
     let (w, h) = input.dimensions();
     let small = if w.max(h) > EXTRACT_MAX_DIM {
         let scale = EXTRACT_MAX_DIM as f32 / w.max(h) as f32;
@@ -385,33 +457,49 @@ fn oklab_dist2(a: &Oklab<f32>, b: &Oklab<f32>) -> f32 {
 // Pairing and anchor construction
 // ---------------------------------------------------------------------------
 
-/// The theme colors a source color may pair with, in slot order.
+/// The theme's slots as assignment targets, in canonical slot order.
 fn theme_targets(theme: &NoctaliaTheme) -> Vec<(&'static str, Oklch<f32>)> {
-    vec![
-        ("primary", rgb_to_oklch(&Rgb(theme.primary))),
-        ("on_primary", rgb_to_oklch(&Rgb(theme.on_primary))),
-        ("surface", rgb_to_oklch(&Rgb(theme.surface))),
-        ("on_surface", rgb_to_oklch(&Rgb(theme.on_surface))),
-        ("surface_variant", rgb_to_oklch(&Rgb(theme.surface_variant))),
-        (
-            "on_surface_variant",
-            rgb_to_oklch(&Rgb(theme.on_surface_variant)),
-        ),
-        ("error", rgb_to_oklch(&Rgb(theme.error))),
-    ]
+    theme
+        .slots()
+        .into_iter()
+        .map(|(name, rgb)| (name, rgb_to_oklch(&Rgb(rgb))))
+        .collect()
 }
 
-/// Pair one source color with its theme color by role: lightness
-/// (structure) dominates, chroma difference is next, hue proximity
-/// breaks ties. The pairing is two-sided by chroma class: near-neutral
-/// sources only consider the theme's low-chroma colors, so they land
-/// on theme neutrals; scheme (non-neutral) sources only consider the
-/// theme's own scheme colors (slots with real chroma), so a dominant
-/// color is always carried to an actual theme color — the distinction
-/// between a native scheme color (which finds its near-identical slot
-/// and stays) and a foreign one (which is moved into the theme's
-/// register) falls out of the theme's own palette, not a special case.
-fn pair_target(src: &Oklch<f32>, targets: &[(&'static str, Oklch<f32>)]) -> usize {
+/// Assign every extracted cluster to a slot of the anchor theme.
+/// Returns one slot name per cluster, in cluster order. The slot map
+/// this produces is a property of the picture and the anchor theme;
+/// the caller may cache it and repaint with any other theme's colors
+/// for the same slots.
+pub fn assign_slots(clusters: &[PaletteColor], anchor: &NoctaliaTheme) -> Vec<String> {
+    let targets = theme_targets(anchor);
+    clusters
+        .iter()
+        .map(|c| targets[assign_slot(c, &targets)].0.to_string())
+        .collect()
+}
+
+/// Assign one source cluster to its slot in the anchor theme, by
+/// role-ordered closeness: lightness (structure) dominates, chroma
+/// difference is next, hue proximity breaks ties. Two gates apply
+/// before cost is even compared:
+///
+/// - Chroma class, two-sided: near-neutral sources only consider the
+///   theme's low-chroma slots, so they land on theme neutrals;
+///   scheme (non-neutral) sources only consider slots with real
+///   chroma, so a dominant color is always carried to an actual
+///   theme color — the distinction between a native scheme color
+///   (which finds its near-identical slot and stays) and a foreign
+///   one (which is moved into the theme's register) falls out of
+///   the theme's own palette, not a special case.
+/// - Prominence: a minor slot (the error family) is ineligible for
+///   any cluster at or above MINOR_SLOT_MAX_SHARE of the image,
+///   however close it is. The gate relaxes only if it would leave
+///   the cluster with no slot at all (a scheme whose only eligible
+///   slot is a minor one) — prominence orders the scheme's roles,
+///   it does not strand a color.
+fn assign_slot(cluster: &PaletteColor, targets: &[(&'static str, Oklch<f32>)]) -> usize {
+    let src = Oklch::from_color(cluster.lab);
     let src_c = src.chroma;
     let neutral_only = src_c < NEUTRAL_SOURCE_CHROMA
         && targets
@@ -422,9 +510,9 @@ fn pair_target(src: &Oklch<f32>, targets: &[(&'static str, Oklch<f32>)]) -> usiz
             .iter()
             .any(|(_, t)| t.chroma >= CHROMATIC_TARGET_CHROMA);
 
-    let mut best_idx = 0;
-    let mut best_cost = f32::MAX;
-    for (i, (_, tgt)) in targets.iter().enumerate() {
+    let mut best: Option<(usize, f32)> = None;
+    let mut best_relaxed: Option<(usize, f32)> = None;
+    for (i, (name, tgt)) in targets.iter().enumerate() {
         if neutral_only && tgt.chroma >= NEUTRAL_TARGET_CHROMA {
             continue;
         }
@@ -436,12 +524,17 @@ fn pair_target(src: &Oklch<f32>, targets: &[(&'static str, Oklch<f32>)]) -> usiz
         let cost = COST_W_LIGHTNESS * (src.l - tgt.l).abs()
             + COST_W_CHROMA * (src_c - tgt.chroma).abs()
             + COST_W_HUE * dh * gate;
-        if cost < best_cost {
-            best_cost = cost;
-            best_idx = i;
+        if best_relaxed.is_none_or(|(_, c)| cost < c) {
+            best_relaxed = Some((i, cost));
+        }
+        if slot_tier(name) == SlotTier::Minor && cluster.weight >= MINOR_SLOT_MAX_SHARE {
+            continue;
+        }
+        if best.is_none_or(|(_, c)| cost < c) {
+            best = Some((i, cost));
         }
     }
-    best_idx
+    best.or(best_relaxed).map(|(i, _)| i).unwrap_or(0)
 }
 
 /// Move a theme color to the source anchor's lightness, along the
@@ -513,15 +606,19 @@ impl Anchor {
     }
 }
 
-fn build_anchors(clusters: &[PaletteColor], theme: &NoctaliaTheme, verbose: bool) -> Vec<Anchor> {
-    let targets = theme_targets(theme);
+fn build_anchors(
+    clusters: &[PaletteColor],
+    assignments: &[String],
+    target_theme: &NoctaliaTheme,
+    verbose: bool,
+) -> Vec<Anchor> {
     let mut anchors: Vec<Anchor> = Vec::with_capacity(clusters.len() + 2);
 
-    for cluster in clusters {
+    for (cluster, slot) in clusters.iter().zip(assignments.iter()) {
         let src_lch = Oklch::from_color(cluster.lab);
-        let idx = pair_target(&src_lch, &targets);
-        let (slot, tgt) = &targets[idx];
-        let target = relight_target(tgt, cluster);
+        let tgt_rgb = target_theme.slot_rgb(slot).unwrap_or(target_theme.primary);
+        let tgt = rgb_to_oklch(&Rgb(tgt_rgb));
+        let target = relight_target(&tgt, cluster);
         if verbose {
             eprintln!(
                 "palette: w={:5.1}% L:{:.3} C:{:.3} H:{:.0}° -> {} (relit L:{:.3} C:{:.3} H:{:.0}°)",
@@ -1025,14 +1122,16 @@ mod tests {
     #[test]
     fn emblem_colors_adopt_gruvbox() {
         // Gabriel's live case (Dec 23, 2026): the emblem under
-        // Gruvbox. In v0.0.142 the purple population's mean hue moved
-        // 306° -> 341° at unchanged chroma — neither the source nor
-        // any Gruvbox color — and the green moved 125° -> 101°,
-        // still reading as the source green-gold. Both dominant
-        // foreign colors must land ON the theme's chromatic slots:
-        // the dark filigree colors on the error register (the only
-        // chromatic slot at their lightness), the bright inlay on
-        // the primary green.
+        // Gruvbox. v0.0.142 moved the purple halfway (306° -> 341°)
+        // at unchanged chroma; v0.0.143 landed it ON a theme color —
+        // but the color was error, the theme's minor signal slot,
+        // chosen only because it was the closest chromatic slot at
+        // the filigree's lightness. Gabriel's ruling: the error
+        // register is a very minor color in the theme; a major
+        // picture color must land on a major slot. Under Gruvbox the
+        // only major chromatic slot is the primary green, so all
+        // three scheme colors take it, at their own lightnesses —
+        // the emblem redrawn in Gruvbox's register.
         let theme = gruvbox();
         let purple = Rgb([107, 63, 160]);
         let green = Rgb([52, 84, 58]);
@@ -1046,14 +1145,21 @@ mod tests {
         let out_purple = rgb_to_oklch(&center_pixel(&out, 0, 24));
         let in_purple = rgb_to_oklch(&purple);
         assert!(
-            hue_dist(out_purple.hue, err.hue) <= 20.0,
-            "purple did not adopt the error register: {:.0}° -> {:.0}° (slot {:.0}°)",
+            hue_dist(out_purple.hue, prim.hue) <= 20.0,
+            "purple did not adopt the primary register: {:.0}° -> {:.0}° (slot {:.0}°)",
+            in_purple.hue.into_positive_degrees(),
+            out_purple.hue.into_positive_degrees(),
+            prim.hue.into_positive_degrees()
+        );
+        assert!(
+            hue_dist(out_purple.hue, err.hue) > 40.0,
+            "purple took the error register: {:.0}° -> {:.0}° (slot {:.0}°)",
             in_purple.hue.into_positive_degrees(),
             out_purple.hue.into_positive_degrees(),
             err.hue.into_positive_degrees()
         );
         assert!(
-            out_purple.chroma >= 0.10,
+            out_purple.chroma >= 0.08,
             "purple chroma not adopted: {} -> {}",
             in_purple.chroma,
             out_purple.chroma
@@ -1063,8 +1169,8 @@ mod tests {
         let out_green = rgb_to_oklch(&center_pixel(&out, 1, 24));
         let in_green = rgb_to_oklch(&green);
         assert!(
-            hue_dist(out_green.hue, err.hue) <= 20.0 || hue_dist(out_green.hue, prim.hue) <= 20.0,
-            "green did not adopt a Gruvbox slot: {:.0}° -> {:.0}°",
+            hue_dist(out_green.hue, prim.hue) <= 20.0,
+            "green did not adopt the primary register: {:.0}° -> {:.0}°",
             in_green.hue.into_positive_degrees(),
             out_green.hue.into_positive_degrees()
         );
@@ -1092,6 +1198,115 @@ mod tests {
             prim.hue.into_positive_degrees()
         );
         assert!((out_lime.l - in_lime.l).abs() <= 0.03);
+    }
+
+    #[test]
+    fn minor_accent_may_take_error() {
+        // The prominence gate is one-directional: error is closed
+        // to major picture colors, not closed outright. A genuinely
+        // minor accent — here 0.5% of the image, a vivid orange-red
+        // whose closest slot is Gruvbox's error — still takes it.
+        let theme = gruvbox();
+        let mut img = RgbImage::new(200, 100);
+        for p in img.pixels_mut() {
+            *p = Rgb([30, 28, 26]);
+        }
+        for x in 0..10 {
+            for y in 0..10 {
+                img.put_pixel(x, y, Rgb([235, 95, 40]));
+            }
+        }
+        let clusters = extract_source_palette(&img);
+        let assignments = assign_slots(&clusters, &theme);
+        let accent_idx = clusters
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.weight.partial_cmp(&b.weight).unwrap())
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(
+            clusters[accent_idx].weight < MINOR_SLOT_MAX_SHARE,
+            "accent is not minor: w={}",
+            clusters[accent_idx].weight
+        );
+        assert_eq!(
+            assignments[accent_idx], "error",
+            "minor accent did not take error"
+        );
+
+        let out = recolor_wallpaper(&img, &theme, false);
+        let got = rgb_to_oklch(&out.get_pixel(5, 5));
+        let err = rgb_to_oklch(&Rgb(theme.error));
+        assert!(
+            hue_dist(got.hue, err.hue) <= 15.0,
+            "accent did not render in the error register: {:.0}° (slot {:.0}°)",
+            got.hue.into_positive_degrees(),
+            err.hue.into_positive_degrees()
+        );
+    }
+
+    #[test]
+    fn slot_roles_carry_across_a_switch() {
+        // Gabriel's switch, mechanically: assign the emblem colors
+        // to slots against Purple Haze (the scheme they were drawn
+        // in), then repaint with Gruvbox's colors for the SAME
+        // slots. The purple holds on_surface_variant under Purple
+        // Haze, so under Gruvbox it must become Gruvbox's
+        // on_surface_variant (warm cream, muted) — not Gruvbox's
+        // error red (a cold-start Gruvbox assignment's rejected
+        // outcome) and not its primary green (the cold-start
+        // outcome). The lime holds primary under both, so it lands
+        // on Gruvbox's primary green either way.
+        let img = block_image(&[[107, 63, 160], [52, 84, 58], [168, 224, 0]], 24);
+        let clusters = extract_source_palette(&img);
+        let assignments = assign_slots(&clusters, &purple_haze());
+        let slot_of = |hue_lo: f32, hue_hi: f32, light: bool| -> String {
+            clusters
+                .iter()
+                .zip(&assignments)
+                .find(|(c, _)| {
+                    let l = Oklch::from_color(c.lab);
+                    let h = l.hue.into_positive_degrees();
+                    h >= hue_lo && h < hue_hi && (l.l > 0.6) == light
+                })
+                .map(|(_, s)| s.clone())
+                .unwrap()
+        };
+        assert_eq!(slot_of(270.0, 335.0, false), "on_surface_variant");
+        assert_eq!(slot_of(85.0, 165.0, false), "surface_variant");
+        assert_eq!(slot_of(85.0, 165.0, true), "primary");
+
+        let switched = recolor_with_assignments(&img, &clusters, &assignments, &gruvbox(), false);
+        let cold = recolor_wallpaper(&img, &gruvbox(), false);
+
+        let sw_purple = rgb_to_oklch(&center_pixel(&switched, 0, 24));
+        let cold_purple = rgb_to_oklch(&center_pixel(&cold, 0, 24));
+        assert!(
+            cold_purple.chroma >= 0.08,
+            "cold-start purple should adopt the primary's chroma: {}",
+            cold_purple.chroma
+        );
+        assert!(
+            sw_purple.chroma <= 0.075 && sw_purple.chroma < cold_purple.chroma,
+            "switched purple kept a major slot's chroma: {} (cold {})",
+            sw_purple.chroma,
+            cold_purple.chroma
+        );
+        let err_hue = rgb_to_oklch(&Rgb(gruvbox().error)).hue;
+        assert!(
+            hue_dist(sw_purple.hue, err_hue) > 40.0,
+            "switched purple took the error hue: {:.0}°",
+            sw_purple.hue.into_positive_degrees()
+        );
+
+        let sw_lime = rgb_to_oklch(&center_pixel(&switched, 2, 24));
+        let prim_hue = rgb_to_oklch(&Rgb(gruvbox().primary)).hue;
+        assert!(
+            hue_dist(sw_lime.hue, prim_hue) <= 15.0 && sw_lime.chroma >= 0.12,
+            "switched inlay did not land on Gruvbox primary: {:.0}° C{}",
+            sw_lime.hue.into_positive_degrees(),
+            sw_lime.chroma
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ pub mod cache;
 pub mod daemon;
 pub mod icons;
 pub mod recolor;
+pub mod slotmap;
 pub mod theme;
 pub mod wallpaper;
 

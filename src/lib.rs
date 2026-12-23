@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoctaliaTheme {
     pub primary: [u8; 3],
     pub on_primary: [u8; 3],
@@ -9,6 +9,50 @@ pub struct NoctaliaTheme {
     pub surface_variant: [u8; 3],
     pub on_surface_variant: [u8; 3],
     pub error: [u8; 3],
+}
+
+impl NoctaliaTheme {
+    /// The theme's colors as named scheme slots, in canonical order.
+    /// The slot names are the mediation layer of the recolor: a
+    /// picture color is assigned to a *slot* (a role in the scheme),
+    /// and a theme switch repaints it with the incoming theme's color
+    /// for the same slot — roles carry across the switch, raw colors
+    /// do not.
+    pub fn slots(&self) -> Vec<(&'static str, [u8; 3])> {
+        vec![
+            ("primary", self.primary),
+            ("on_primary", self.on_primary),
+            ("surface", self.surface),
+            ("on_surface", self.on_surface),
+            ("surface_variant", self.surface_variant),
+            ("on_surface_variant", self.on_surface_variant),
+            ("error", self.error),
+        ]
+    }
+
+    /// One slot's color by name.
+    pub fn slot_rgb(&self, name: &str) -> Option<[u8; 3]> {
+        self.slots()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, rgb)| rgb)
+    }
+
+    /// Rebuild a theme from named slot colors (e.g. a palette
+    /// snapshot persisted by the slot-map state). Returns None if any
+    /// slot is missing.
+    pub fn from_slots(slots: &[(&str, [u8; 3])]) -> Option<NoctaliaTheme> {
+        let get = |name: &str| slots.iter().find(|(n, _)| *n == name).map(|(_, rgb)| *rgb);
+        Some(NoctaliaTheme {
+            primary: get("primary")?,
+            on_primary: get("on_primary")?,
+            surface: get("surface")?,
+            on_surface: get("on_surface")?,
+            surface_variant: get("surface_variant")?,
+            on_surface_variant: get("on_surface_variant")?,
+            error: get("error")?,
+        })
+    }
 }
 
 impl NoctaliaTheme {

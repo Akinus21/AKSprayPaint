@@ -1,4 +1,4 @@
-use crate::utils::{cache, recolor, theme, wallpaper};
+use crate::utils::{cache, recolor, slotmap, theme, wallpaper};
 use std::path::{Path, PathBuf};
 
 /// Where a recolored copy lands when an output directory is requested:
@@ -49,6 +49,16 @@ pub fn run(
                 "Using cached recolored wallpaper: {}",
                 cached_path.display()
             );
+            // A cached render under this palette means a recolor
+            // into it already completed; keep the slot-map state's
+            // last-palette snapshot in step so the next switch still
+            // anchors on the right outgoing theme.
+            if let (Some(wp_hash), Some(theme_data)) = (
+                slotmap::hash_file(&wp_path),
+                akspraypaint::parse_theme(&theme_content),
+            ) {
+                slotmap::record_applied(&wp_hash, &theme_data, &hash);
+            }
             if let Some(dir) = out_dir {
                 let out = write_output_copy(&cached_path, dir, &wp_path)?;
                 if no_apply {
@@ -87,7 +97,34 @@ pub fn recolor_into(
     let rgb_img = img.to_rgb8();
 
     let (theme_data, _) = theme::read_theme()?;
-    let recolored = recolor::recolor_wallpaper(&rgb_img, &theme_data, verbose);
+    // Slot-mediated recolor: assign the picture's colors to slots
+    // against the anchor palette (the outgoing theme on a switch,
+    // the active theme on a cold start), then paint with the active
+    // theme's colors for those slots.
+    let wp_hash = slotmap::hash_file(wp_path).unwrap_or_default();
+    let clusters = recolor::extract_source_palette(&rgb_img);
+    let resolution = slotmap::resolve(&wp_hash, &clusters, &theme_data, verbose);
+    eprintln!(
+        "slotmap: anchor {} ({}), slot map {}",
+        slotmap::palette_hash(&resolution.anchor),
+        if resolution.outgoing {
+            "outgoing theme"
+        } else {
+            "active theme"
+        },
+        if resolution.reused {
+            "reused"
+        } else {
+            "derived"
+        }
+    );
+    let recolored = recolor::recolor_with_assignments(
+        &rgb_img,
+        &clusters,
+        &resolution.assignments,
+        &theme_data,
+        verbose,
+    );
 
     let mut buf = std::io::Cursor::new(Vec::new());
     let ext = wp_path.extension().unwrap_or_default().to_string_lossy();
@@ -108,6 +145,7 @@ pub fn recolor_into(
 
     let dest = cache::save_to_cache(buf.get_ref(), hash, wp_path)?;
     eprintln!("Saved recolored wallpaper: {}", dest.display());
+    slotmap::record_applied(&wp_hash, &theme_data, hash);
     if let Some(dir) = output_dir {
         let out = write_output_copy(&dest, dir, wp_path)?;
         if no_apply {

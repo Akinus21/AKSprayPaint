@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-fn cache_root() -> PathBuf {
+pub fn cache_root() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("akspraypaint")
