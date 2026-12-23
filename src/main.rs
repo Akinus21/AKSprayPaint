@@ -87,6 +87,17 @@ enum IconsSubcommand {
     },
     /// Watch for theme changes and automatically recolor icons
     Watch,
+    /// Recolor standalone raster icon files in place, keeping the
+    /// originals (for icons no icon pack or web app entry owns,
+    /// e.g. the flux tray icon in the hicolor theme)
+    RecolorRaster {
+        /// Icon files to recolor
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Verbose output
+        #[arg(long)]
+        verbose: bool,
+    },
 }
 
 fn main() -> Result<(), String> {
@@ -128,6 +139,9 @@ fn main() -> Result<(), String> {
                 commands::icons::recolor(theme.as_deref(), verbose)
             }
             IconsSubcommand::Watch => commands::icons::watch(),
+            IconsSubcommand::RecolorRaster { paths, verbose } => {
+                commands::icons::recolor_raster(&paths, verbose)
+            }
         },
         Command::Set { path } => commands::set::set(&path),
         Command::Status => commands::set::status(),
