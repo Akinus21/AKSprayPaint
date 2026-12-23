@@ -11,9 +11,15 @@
 //!    dominated by lightness (darkest source colors take the theme's
 //!    dark/background colors, lightest take its light/foreground
 //!    colors), with chroma difference next and hue proximity as the
-//!    tiebreak. Near-neutral sources are only paired with the theme's
-//!    own low-chroma colors, so grays and silvers land on theme
-//!    neutrals, never on a saturated accent.
+//!    tiebreak. Pairing is two-sided by chroma class: near-neutral
+//!    sources are only paired with the theme's own low-chroma colors,
+//!    so grays and silvers land on theme neutrals, never on a saturated
+//!    accent — and scheme (non-neutral) sources are only paired with
+//!    the theme's own scheme colors, never with a near-neutral text
+//!    slot whose hue is an accident of its tint. A dominant color is
+//!    therefore always carried to an actual theme color: native
+//!    scheme colors find their near-identical slot and stay; foreign
+//!    ones are moved into the theme's register.
 //! 3. **Relight the paired theme color to the source color's
 //!    lightness**, along the theme color's own hue. The anchor target
 //!    is a genuine theme color — the recolor actually arrives at the
@@ -66,6 +72,18 @@ const KMEANS_MAX_ITERS: usize = 100;
 /// only pair with a theme color below NEUTRAL_TARGET_CHROMA.
 const NEUTRAL_SOURCE_CHROMA: f32 = 0.03;
 const NEUTRAL_TARGET_CHROMA: f32 = 0.09;
+
+/// A non-neutral (scheme) source color may only pair with a theme
+/// color at or above this chroma — the theme's own scheme colors,
+/// never a near-neutral "on_" text slot. A text slot's hue is an
+/// accident of its tint: pairing a saturated cluster with it either
+/// strands the cluster in its foreign hue family (when the tint
+/// happens to share that family) or hands it a nonsense target on the
+/// far side of the color wheel that the displacement field dilutes
+/// into a half-move. Measured on v0.0.141: the emblem's green filigree
+/// paired with Purple Haze's green-tinted on_primary and moved 8.6° —
+/// it stayed green under a theme with no green in it.
+const CHROMATIC_TARGET_CHROMA: f32 = 0.04;
 
 /// Pairing cost weights: lightness first (structure/role), chroma
 /// second, hue only as a gated tiebreak.
@@ -292,19 +310,32 @@ fn theme_targets(theme: &NoctaliaTheme) -> Vec<(&'static str, Oklch<f32>)> {
 
 /// Pair one source color with its theme color by role: lightness
 /// (structure) dominates, chroma difference is next, hue proximity
-/// breaks ties. Near-neutral sources only consider the theme's
-/// low-chroma colors, so they land on theme neutrals.
+/// breaks ties. The pairing is two-sided by chroma class: near-neutral
+/// sources only consider the theme's low-chroma colors, so they land
+/// on theme neutrals; scheme (non-neutral) sources only consider the
+/// theme's own scheme colors (slots with real chroma), so a dominant
+/// color is always carried to an actual theme color — the distinction
+/// between a native scheme color (which finds its near-identical slot
+/// and stays) and a foreign one (which is moved into the theme's
+/// register) falls out of the theme's own palette, not a special case.
 fn pair_target(src: &Oklch<f32>, targets: &[(&'static str, Oklch<f32>)]) -> usize {
     let src_c = src.chroma;
     let neutral_only = src_c < NEUTRAL_SOURCE_CHROMA
         && targets
             .iter()
             .any(|(_, t)| t.chroma < NEUTRAL_TARGET_CHROMA);
+    let chromatic_only = src_c >= NEUTRAL_SOURCE_CHROMA
+        && targets
+            .iter()
+            .any(|(_, t)| t.chroma >= CHROMATIC_TARGET_CHROMA);
 
     let mut best_idx = 0;
     let mut best_cost = f32::MAX;
     for (i, (_, tgt)) in targets.iter().enumerate() {
         if neutral_only && tgt.chroma >= NEUTRAL_TARGET_CHROMA {
+            continue;
+        }
+        if chromatic_only && tgt.chroma < CHROMATIC_TARGET_CHROMA {
             continue;
         }
         let dh = hue_dist(src.hue, tgt.hue) / 180.0;
@@ -540,6 +571,21 @@ mod tests {
         }
     }
 
+    /// The builtin "Noctalia" theme's slot values, as rendered into
+    /// colors.json on Gabriel's desktop (Dec 23, 2026) — the palette
+    /// his "purple and green did not change" screenshot was made with.
+    fn builtin_noctalia() -> NoctaliaTheme {
+        NoctaliaTheme {
+            primary: [247, 233, 168],
+            on_primary: [48, 44, 30],
+            surface: [0, 0, 0],
+            on_surface: [236, 233, 244],
+            surface_variant: [14, 15, 43],
+            on_surface_variant: [165, 167, 198],
+            error: [237, 130, 150],
+        }
+    }
+
     fn block_image(colors: &[[u8; 3]], block: u32) -> RgbImage {
         let n = colors.len() as u32;
         let mut img = RgbImage::new(block * n, block);
@@ -605,6 +651,12 @@ mod tests {
         // The emblem's own colors recolored to Purple Haze — the
         // scheme they were drawn from. A palette-to-palette recolor
         // must leave an already-on-scheme image essentially alone.
+        // The filigree green is the one exception, by Gabriel's
+        // ruling: it is FOREIGN to Purple Haze (the theme has no
+        // green), so it must be carried to a theme color even here —
+        // near-identity is a property of native scheme colors. It is
+        // asserted separately below.
+        let green_idx = 4;
         let colors: [[u8; 3]; 7] = [
             [11, 7, 13],     // Purple Haze surface / emblem background
             [168, 224, 0],   // lime inlay
@@ -617,6 +669,9 @@ mod tests {
         let img = block_image(&colors, 24);
         let out = recolor_wallpaper(&img, &purple_haze(), false);
         for (i, c) in colors.iter().enumerate() {
+            if i == green_idx {
+                continue;
+            }
             let got = center_pixel(&out, i as u32, 24);
             let orig = Rgb(*c);
             let dl = (rgb_to_oklch(&got).l - rgb_to_oklch(&orig).l).abs();
@@ -639,6 +694,89 @@ mod tests {
                 got.0
             );
         }
+
+        // The foreign green: lightness holds, hue is carried into
+        // Purple Haze's purple family (its surface_variant register).
+        let got = rgb_to_oklch(&center_pixel(&out, green_idx as u32, 24));
+        let orig = rgb_to_oklch(&Rgb(colors[green_idx]));
+        assert!(
+            (got.l - orig.l).abs() <= 0.03,
+            "green lightness moved: {} -> {}",
+            orig.l,
+            got.l
+        );
+        let ph_purple_hue = rgb_to_oklch(&Rgb(purple_haze().surface_variant)).hue;
+        assert!(
+            hue_dist(got.hue, orig.hue) > 40.0,
+            "foreign green barely moved under Purple Haze: {:.0}° -> {:.0}°",
+            orig.hue.into_positive_degrees(),
+            got.hue.into_positive_degrees()
+        );
+        assert!(
+            hue_dist(got.hue, ph_purple_hue) <= 45.0,
+            "green did not land in Purple Haze's purple family: {:.0}° (family {:.0}°)",
+            got.hue.into_positive_degrees(),
+            ph_purple_hue.into_positive_degrees()
+        );
+    }
+
+    #[test]
+    fn dominant_colors_adopt_builtin_noctalia() {
+        // Gabriel's screenshot case: the emblem under the builtin
+        // Noctalia theme. In v0.0.141 the purple paired with the
+        // near-neutral on_primary text slot (hue 94°) and the field
+        // diluted the move, and the green slid to a muted olive that
+        // is no color the theme owns. Both dominant scheme colors
+        // must land on real theme colors: purple on the theme's
+        // violet surface_variant register, green out of the green
+        // family entirely, the lime inlay on the error salmon.
+        let theme = builtin_noctalia();
+        let purple = Rgb([107, 63, 160]);
+        let green = Rgb([52, 84, 58]);
+        let lime = Rgb([168, 224, 0]);
+        let img = block_image(&[purple.0, green.0, lime.0], 24);
+        let out = recolor_wallpaper(&img, &theme, false);
+
+        let sv_hue = rgb_to_oklch(&Rgb(theme.surface_variant)).hue;
+        let out_purple = rgb_to_oklch(&center_pixel(&out, 0, 24));
+        let in_purple = rgb_to_oklch(&purple);
+        assert!(
+            hue_dist(out_purple.hue, sv_hue) <= 40.0,
+            "purple did not adopt the theme violet: {:.0}° -> {:.0}° (target family {:.0}°)",
+            in_purple.hue.into_positive_degrees(),
+            out_purple.hue.into_positive_degrees(),
+            sv_hue.into_positive_degrees()
+        );
+        assert!((out_purple.l - in_purple.l).abs() <= 0.03);
+
+        let out_green = rgb_to_oklch(&center_pixel(&out, 1, 24));
+        let in_green = rgb_to_oklch(&green);
+        assert!(
+            hue_dist(out_green.hue, in_green.hue) > 40.0,
+            "green stayed in its foreign family: {:.0}° -> {:.0}°",
+            in_green.hue.into_positive_degrees(),
+            out_green.hue.into_positive_degrees()
+        );
+        assert!((out_green.l - in_green.l).abs() <= 0.03);
+
+        // The inlay must land ON one of the theme's accent hues
+        // (error salmon, as in the real render, or the pale-yellow
+        // primary). Note the move need not be large: the primary's
+        // yellow sits only ~28° from lime, so adoption is measured
+        // by distance to the accent hue, not distance traveled.
+        let err_hue = rgb_to_oklch(&Rgb(theme.error)).hue;
+        let prim_hue = rgb_to_oklch(&Rgb(theme.primary)).hue;
+        let out_lime = rgb_to_oklch(&center_pixel(&out, 2, 24));
+        let in_lime = rgb_to_oklch(&lime);
+        assert!(
+            hue_dist(out_lime.hue, err_hue) <= 50.0 || hue_dist(out_lime.hue, prim_hue) <= 40.0,
+            "inlay did not adopt a theme accent: {:.0}° -> {:.0}° (error {:.0}°, primary {:.0}°)",
+            in_lime.hue.into_positive_degrees(),
+            out_lime.hue.into_positive_degrees(),
+            err_hue.into_positive_degrees(),
+            prim_hue.into_positive_degrees()
+        );
+        assert!((out_lime.l - in_lime.l).abs() <= 0.03);
     }
 
     #[test]
