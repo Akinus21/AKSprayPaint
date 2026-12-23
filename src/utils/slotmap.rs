@@ -28,6 +28,9 @@
 //!   extraction (extraction is deterministic, so they match unless
 //!   the extraction itself changed across versions — then the map
 //!   is re-derived against its own anchor palette and overwritten).
+//!   Maps also carry a format version that is bumped when the
+//!   assignment *rules* change, so a rule fix never inherits maps
+//!   derived under the old rules.
 //!
 //! Cold start — no snapshot, snapshot for a different wallpaper, or
 //! snapshot equal to the active palette (a manual re-run, a mode
@@ -46,7 +49,15 @@ use akspraypaint::NoctaliaTheme;
 use crate::utils::cache;
 use crate::utils::recolor::{assign_slots, PaletteColor};
 
-const STATE_VERSION: u32 = 1;
+/// Slot-map state format version. Bump whenever the assignment
+/// rules change: a cached map is a frozen product of the rules
+/// that derived it, and reusing one across a rule change would
+/// silently resurrect the old behavior (v1 maps, derived under the
+/// share-only prominence gate, assign the emblem's inlay to error;
+/// the two-axis gate must not inherit that). Maps whose version
+/// differs are ignored and re-derived. Last-palette snapshots are
+/// unaffected — they store palettes, not assignments.
+const STATE_VERSION: u32 = 2;
 /// A stored cluster center must sit this close (Oklab distance) to
 /// the fresh extraction's center at the same position for a cached
 /// slot map to be trusted.
@@ -175,7 +186,10 @@ fn load_last_palette(wallpaper_hash: &str) -> Option<LastPaletteFile> {
 fn load_slot_map(wallpaper_hash: &str, anchor_hash: &str) -> Option<SlotMapFile> {
     let content = std::fs::read_to_string(slotmap_path(wallpaper_hash, anchor_hash)).ok()?;
     let map: SlotMapFile = serde_json::from_str(&content).ok()?;
-    if map.wallpaper_hash == wallpaper_hash && map.anchor_hash == anchor_hash {
+    if map.version == STATE_VERSION
+        && map.wallpaper_hash == wallpaper_hash
+        && map.anchor_hash == anchor_hash
+    {
         Some(map)
     } else {
         None

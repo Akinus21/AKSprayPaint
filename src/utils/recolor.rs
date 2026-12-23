@@ -39,11 +39,16 @@
 //!    families are major; secondary/tertiary are accents; the error
 //!    family is minor — it exists to signal errors, a rare accent),
 //!    and a minor slot may only ever receive a genuinely minor
-//!    picture color. A dominant picture color landing on error is
-//!    wrong no matter how close the raw distance is: under Gruvbox,
-//!    v0.0.143 painted the emblem's purple filigree — one of the
-//!    picture's major colors — with the theme's error red, simply
-//!    because error was the closest chromatic slot at its lightness.
+//!    picture color — minor in share *and* near-neutral. A dominant
+//!    picture color landing on error is wrong no matter how close
+//!    the raw distance is: under Gruvbox, v0.0.143 painted the
+//!    emblem's purple filigree — one of the picture's major
+//!    colors — with the theme's error red, simply because error
+//!    was the closest chromatic slot at its lightness. And share
+//!    alone is not the measure: the emblem's inlay is 0.43% of the
+//!    pixels but its highest-chroma, signature color, and a
+//!    share-only gate let it take error under Eldritch, Noctalia
+//!    and Rosé Pine — the same wrong, one size down.
 //! 3. **Relight the paired theme color to the source color's
 //!    lightness**, along the theme color's own hue, with the theme
 //!    color's own chroma (reduced only to fit the sRGB gamut at that
@@ -145,13 +150,35 @@ const COST_W_HUE: f32 = 0.3;
 /// Prominence correspondence, the load-bearing constraint on slot
 /// assignment: a *minor* slot (the error family — a rare signal
 /// accent in a scheme) may only receive a genuinely minor picture
-/// color, one covering less than this share of the image. Major
-/// picture colors must land on major slots. 1% of pixels is the
-/// line: a color at or above it is a real participant in the
-/// picture's scheme (the emblem's filigree colors run 2–3% each);
-/// below it, a color is an accent detail of the kind error exists
-/// to express. The gate is one-directional: a minor picture color
-/// may still take a major slot when it aligns best there.
+/// color. "Genuinely minor" is measured on two axes, and a color
+/// must be minor on BOTH:
+///
+/// - Share: below MINOR_SLOT_MAX_SHARE of the image. At or above
+///   1% of pixels a color is a real participant in the picture's
+///   scheme (the emblem's filigree colors run 2–3% each); below it,
+///   it may be a mere detail. This was the original gate, and it is
+///   what keeps a dominant picture color off error.
+/// - Chroma: below NEUTRAL_SOURCE_CHROMA — near-neutral, the same
+///   boundary the extraction and the chroma-class gate use. A
+///   saturated color is a deliberate participant in the picture's
+///   scheme at ANY share: the emblem's inlay is 0.43% of the pixels
+///   but the highest-chroma color in the image, its signature
+///   accent. Share alone called it minor, and under anchors whose
+///   error sits at its lightness (Eldritch, Noctalia, Rosé Pine) it
+///   took error and rendered in the salmon signal register —
+///   the same wrongness as the Gruvbox purple case, one size down.
+///   Above the neutral boundary a color has a hue identity of its
+///   own; error may not overwrite it, however few pixels it covers.
+///
+/// What remains eligible for a minor slot is a near-neutral speck
+/// of negligible share — a color with no register of its own to
+/// violate (and the chroma-class gate already keeps neutrals off
+/// saturated slots whenever the scheme offers a neutral target, so
+/// in practice error retires from painting picture content at all;
+/// it stays reachable only through the relaxation fallback below,
+/// for degenerate schemes that offer a cluster nothing else). The
+/// gate is one-directional: a minor picture color may still take a
+/// major slot when it aligns best there.
 const MINOR_SLOT_MAX_SHARE: f32 = 0.01;
 
 /// A slot's prominence in the scheme, from its role family. Major:
@@ -504,11 +531,14 @@ pub fn assign_slots(clusters: &[PaletteColor], anchor: &NoctaliaTheme) -> Vec<St
 ///   one (which is moved into the theme's register) falls out of
 ///   the theme's own palette, not a special case.
 /// - Prominence: a minor slot (the error family) is ineligible for
-///   any cluster at or above MINOR_SLOT_MAX_SHARE of the image,
-///   however close it is. The gate relaxes only if it would leave
-///   the cluster with no slot at all (a scheme whose only eligible
-///   slot is a minor one) — prominence orders the scheme's roles,
-///   it does not strand a color.
+///   any cluster that is major on either prominence axis — at or
+///   above MINOR_SLOT_MAX_SHARE of the image, or at or above
+///   NEUTRAL_SOURCE_CHROMA (a saturated color is a scheme
+///   participant at any share; see the constant's docs). The gate
+///   relaxes only if it would leave the cluster with no slot at
+///   all (a scheme whose only eligible slot is a minor one) —
+///   prominence orders the scheme's roles, it does not strand a
+///   color.
 fn assign_slot(cluster: &PaletteColor, targets: &[(&'static str, Oklch<f32>)]) -> usize {
     let src = Oklch::from_color(cluster.lab);
     let src_c = src.chroma;
@@ -538,7 +568,9 @@ fn assign_slot(cluster: &PaletteColor, targets: &[(&'static str, Oklch<f32>)]) -
         if best_relaxed.is_none_or(|(_, c)| cost < c) {
             best_relaxed = Some((i, cost));
         }
-        if slot_tier(name) == SlotTier::Minor && cluster.weight >= MINOR_SLOT_MAX_SHARE {
+        if slot_tier(name) == SlotTier::Minor
+            && (cluster.weight >= MINOR_SLOT_MAX_SHARE || src_c >= NEUTRAL_SOURCE_CHROMA)
+        {
             continue;
         }
         if best.is_none_or(|(_, c)| cost < c) {
@@ -987,7 +1019,10 @@ mod tests {
         // is no color the theme owns. Both dominant scheme colors
         // must land on real theme colors: purple on the theme's
         // violet surface_variant register, green out of the green
-        // family entirely, the lime inlay on the error salmon.
+        // family entirely, the lime inlay on a theme accent (the
+        // pale-yellow primary — at this block's 33% share the error
+        // slot is prominence-gated; see signature_accent tests for
+        // the small-share case).
         let theme = builtin_noctalia();
         let purple = Rgb([107, 63, 160]);
         let green = Rgb([52, 84, 58]);
@@ -1018,10 +1053,12 @@ mod tests {
         assert!((out_green.l - in_green.l).abs() <= 0.03);
 
         // The inlay must land ON one of the theme's accent hues
-        // (error salmon, as in the real render, or the pale-yellow
-        // primary). Note the move need not be large: the primary's
-        // yellow sits only ~28° from lime, so adoption is measured
-        // by distance to the accent hue, not distance traveled.
+        // (the pale-yellow primary; the error salmon only ever
+        // receives genuinely minor colors — minor in share *and*
+        // near-neutral — and this block is neither). Note the move
+        // need not be large: the primary's yellow sits only ~28°
+        // from lime, so adoption is measured by distance to the
+        // accent hue, not distance traveled.
         let err_hue = rgb_to_oklch(&Rgb(theme.error)).hue;
         let prim_hue = rgb_to_oklch(&Rgb(theme.primary)).hue;
         let out_lime = rgb_to_oklch(&center_pixel(&out, 2, 24));
@@ -1215,12 +1252,31 @@ mod tests {
         assert!((out_lime.l - in_lime.l).abs() <= 0.03);
     }
 
+    /// Eldritch (dark), the palette Noctalia serves on Gabriel's
+    /// desktop — mint primary, deep blue surfaces, salmon error at
+    /// a mid lightness.
+    fn eldritch() -> NoctaliaTheme {
+        NoctaliaTheme {
+            primary: [55, 244, 153],
+            on_primary: [23, 25, 40],
+            surface: [0, 0, 0],
+            on_surface: [235, 250, 250],
+            surface_variant: [10, 16, 34],
+            on_surface_variant: [171, 180, 218],
+            error: [241, 108, 117],
+        }
+    }
+
     #[test]
-    fn minor_accent_may_take_error() {
-        // The prominence gate is one-directional: error is closed
-        // to major picture colors, not closed outright. A genuinely
-        // minor accent — here 0.5% of the image, a vivid orange-red
-        // whose closest slot is Gruvbox's error — still takes it.
+    fn minor_vivid_accent_never_takes_error() {
+        // The prominence gate's chroma axis: a vivid accent is a
+        // scheme participant at ANY share. This is the construction
+        // the pre-0.0.147 rule blessed taking error — 0.5% of the
+        // image, a saturated orange-red whose closest slot is
+        // Gruvbox's error. Gabriel's ruling (the Eldritch inlay
+        // case): share alone is the wrong measure of prominence;
+        // a saturated, deliberate accent must land on a major or
+        // accent slot — here Gruvbox's primary.
         let theme = gruvbox();
         let mut img = RgbImage::new(200, 100);
         for p in img.pixels_mut() {
@@ -1241,23 +1297,125 @@ mod tests {
             .unwrap();
         assert!(
             clusters[accent_idx].weight < MINOR_SLOT_MAX_SHARE,
-            "accent is not minor: w={}",
+            "accent is not minor in share: w={}",
             clusters[accent_idx].weight
         );
+        assert!(
+            Oklch::from_color(clusters[accent_idx].lab).chroma >= NEUTRAL_SOURCE_CHROMA,
+            "accent is not chromatic: C={}",
+            Oklch::from_color(clusters[accent_idx].lab).chroma
+        );
         assert_eq!(
-            assignments[accent_idx], "error",
-            "minor accent did not take error"
+            assignments[accent_idx], "primary",
+            "vivid minor accent did not take the major slot"
         );
 
         let out = recolor_wallpaper(&img, &theme, false);
         let got = rgb_to_oklch(&out.get_pixel(5, 5));
         let err = rgb_to_oklch(&Rgb(theme.error));
+        let prim = rgb_to_oklch(&Rgb(theme.primary));
         assert!(
-            hue_dist(got.hue, err.hue) <= 15.0,
-            "accent did not render in the error register: {:.0}° (slot {:.0}°)",
+            hue_dist(got.hue, prim.hue) <= 25.0,
+            "accent did not render in the primary register: {:.0}° (slot {:.0}°)",
+            got.hue.into_positive_degrees(),
+            prim.hue.into_positive_degrees()
+        );
+        assert!(
+            hue_dist(got.hue, err.hue) > 40.0,
+            "accent rendered in the error register: {:.0}° (slot {:.0}°)",
             got.hue.into_positive_degrees(),
             err.hue.into_positive_degrees()
         );
+    }
+
+    #[test]
+    fn signature_accent_never_takes_error() {
+        // Gabriel's judged case (Dec 23, 2026): the emblem
+        // wallpaper's inlay — 0.43% of the pixels, but the image's
+        // highest-chroma cluster (C 0.134), its signature accent.
+        // Eldritch's error sits at almost exactly the inlay's
+        // lightness (ΔL 0.009) and beat its primary on cost
+        // (0.201 vs 0.252); the share-only gate let it through,
+        // and the switch to Noctalia painted the inlay with
+        // Noctalia's error — salmon pink in a blue/yellow theme.
+        // The cluster values below are the real extraction's,
+        // verbatim. Under Eldritch it must now take the primary;
+        // under Noctalia itself (the cold start has the same
+        // defect: its error is again the closest slot) it must
+        // not take error either.
+        let inlay = PaletteColor {
+            lab: Oklab {
+                l: 0.686,
+                a: -0.076,
+                b: 0.110,
+            },
+            weight: 0.0043,
+        };
+        let ground = PaletteColor {
+            lab: Oklab {
+                l: 0.118,
+                a: 0.004,
+                b: -0.009,
+            },
+            weight: 0.20,
+        };
+        let clusters = [ground, inlay];
+        assert_eq!(assign_slots(&clusters, &eldritch())[1], "primary");
+        assert_ne!(assign_slots(&clusters, &builtin_noctalia())[1], "error");
+    }
+
+    #[test]
+    fn minor_neutral_speck_may_still_take_error() {
+        // The gate's remnant: a color minor on BOTH axes — tiny
+        // share, near-neutral — has no register of its own for
+        // error to violate, and stays eligible. Constructed with
+        // an all-vivid scheme (no low-chroma slot at all, so the
+        // chroma-class gate does not pre-filter the speck away
+        // from error) whose error sits at the speck's lightness.
+        let theme = NoctaliaTheme {
+            primary: [55, 244, 153],
+            on_primary: [200, 30, 90],
+            surface: [20, 60, 200],
+            on_surface: [240, 200, 40],
+            surface_variant: [120, 40, 200],
+            on_surface_variant: [20, 120, 160],
+            error: [241, 108, 117],
+        };
+        let speck = PaletteColor {
+            lab: Oklab {
+                l: 0.68,
+                a: 0.004,
+                b: 0.002,
+            },
+            weight: 0.002,
+        };
+        assert_eq!(assign_slots(&[speck], &theme)[0], "error");
+    }
+
+    #[test]
+    fn minor_gate_relaxes_rather_than_stranding() {
+        // Prominence orders roles; it does not strand a color. In
+        // a degenerate scheme whose only chromatic slot is the
+        // error family, a saturated cluster still takes error via
+        // the relaxation fallback rather than having no slot.
+        let theme = NoctaliaTheme {
+            primary: [128, 128, 128],
+            on_primary: [40, 40, 40],
+            surface: [0, 0, 0],
+            on_surface: [235, 235, 235],
+            surface_variant: [25, 25, 25],
+            on_surface_variant: [170, 170, 170],
+            error: [241, 108, 117],
+        };
+        let inlay = PaletteColor {
+            lab: Oklab {
+                l: 0.686,
+                a: -0.076,
+                b: 0.110,
+            },
+            weight: 0.0043,
+        };
+        assert_eq!(assign_slots(&[inlay], &theme)[0], "error");
     }
 
     #[test]
