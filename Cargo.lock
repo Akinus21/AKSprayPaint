@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "akspraypaint"
-version = "0.0.146"
+version = "0.0.148"
 dependencies = [
  "clap",
  "dirs",

@@ -89,8 +89,10 @@ pub fn read_theme() -> Result<(NoctaliaTheme, String), String> {
 /// would serve a previous ruleset's render as current (a legacy
 /// no-regrade render under a light theme is exactly the dark
 /// wallpaper the re-grade exists to fix). Epoch 1: mode-aware
-/// re-grading.
-const RENDER_RULES_EPOCH: u32 = 1;
+/// re-grading. Epoch 2: accent anchoring for graphics, and
+/// field-role anchors taking the one canonical ground on a
+/// re-grade.
+const RENDER_RULES_EPOCH: u32 = 2;
 
 pub fn theme_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
