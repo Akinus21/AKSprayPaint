@@ -60,7 +60,11 @@ use crate::utils::recolor::{assign_slots_mirrored, image_mode, theme_mode, Palet
 /// assignment may mirror lightness when the image's mode and the
 /// anchor's mode disagree — v2 maps derived across a mode flip
 /// pair roles by the old grade and must not be inherited.)
-const STATE_VERSION: u32 = 3;
+/// (v4: mirrored pairing no longer forces tinted-neutral sources
+/// — chroma below MIRRORED_FORCE_CHROMATIC_CHROMA — onto
+/// saturated slots; v3 maps derived across a mode flip hand
+/// structural tones to the primary and must not be inherited.)
+const STATE_VERSION: u32 = 4;
 /// A stored cluster center must sit this close (Oklab distance) to
 /// the fresh extraction's center at the same position for a cached
 /// slot map to be trusted.

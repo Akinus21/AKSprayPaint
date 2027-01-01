@@ -76,9 +76,18 @@
 //!    received translation-only candidates that were near-identity.
 //!    Measured in the Phase 1 distributions of the Eldritch switch:
 //!    the fix is in the transfer, not the pairing.)
-//! 5. **Extremes are pinned.** Synthetic black→black and white→white
-//!    anchors keep near-black near-black and near-white near-white,
-//!    whatever the theme's darkest and lightest slots are.
+//! 5. **Extremes are pinned — within a mode.** Synthetic
+//!    black→black and white→white anchors keep near-black
+//!    near-black and near-white near-white, whatever the theme's
+//!    darkest and lightest slots are. On a re-grade the pins are
+//!    dropped (see `build_anchors`): an identity extreme has no
+//!    meaning in the new grade, and the picture's own extreme
+//!    clusters carry their tails through the remap — a vignette
+//!    tail follows the field, a specular tail follows the ink,
+//!    each in its own role. (Pinned, the vignette tore against
+//!    the re-graded field into a ragged mid-gray band; re-anchored
+//!    to the lightest target, the white pin cliffed against the
+//!    ink anchor and speckled the rim.)
 //! 6. **Mode flips re-grade.** Steps 3–4 preserve the image's tonal
 //!    grade *within* a mode: a dark wallpaper recolored into another
 //!    dark theme stays dark, as it should. But when the incoming
@@ -181,6 +190,13 @@ const NEUTRAL_TARGET_CHROMA: f32 = 0.09;
 /// it stayed green under a theme with no green in it.
 const CHROMATIC_TARGET_CHROMA: f32 = 0.04;
 
+/// In mirrored (cross-mode) pairing, a source color is only
+/// *forced* onto the theme's chromatic slots at or above this
+/// chroma — a color with a hue identity of its own. Below it a
+/// source is a tinted neutral and pairs by role (see
+/// `assign_slot`).
+const MIRRORED_FORCE_CHROMATIC_CHROMA: f32 = 0.06;
+
 /// Pairing cost weights: lightness first (structure/role), chroma
 /// second, hue only as a gated tiebreak.
 const COST_W_LIGHTNESS: f32 = 1.0;
@@ -262,6 +278,21 @@ fn slot_tier(name: &str) -> SlotTier {
 /// hue stopped halfway to the target. The centroid moved; the
 /// color didn't.)
 const OFFSET_RESIDUE: f32 = 0.2;
+
+/// Texture suppression on a re-grade. A pixel's offset from its
+/// anchor — its lightness shading and its chroma residue — is
+/// texture designed for the source ground: brushed noise that is
+/// subtle on a near-black field reads as dirt at the same Oklab
+/// amplitude on a pale one, and anchor-responsibility noise
+/// between anchors whose targets a flip has pulled far apart
+/// becomes visible mottle. The farther an anchor's lightness
+/// moved, the less of the source texture survives its transfer:
+/// keep = (1 - TEXTURE_SUPPRESS_PER_MOVE * move), floored at
+/// TEXTURE_KEEP_MIN. Within a mode every target is relit to its
+/// source, the move is zero, and the keep is exactly 1 — the
+/// legacy transfer is untouched.
+const TEXTURE_SUPPRESS_PER_MOVE: f32 = 1.15;
+const TEXTURE_KEEP_MIN: f32 = 0.12;
 
 /// Responsibility field shape: weight = 1 / (dist² + FIELD_RADIUS²)^SHARPNESS.
 const FIELD_RADIUS: f32 = 0.04;
@@ -918,11 +949,28 @@ fn assign_slot(
         Some((axis, lo, hi)) => (axis - src.l).clamp(lo, hi),
         None => src.l,
     };
+    // Across a mode flip (mirrored pairing) the forcing bar is
+    // higher. A tinted neutral — a whisper of chroma over a
+    // structural tone, C 0.03–0.05 — has no hue identity to
+    // protect; its mirrored lightness lands on the field, and
+    // barring it from the low-chroma field family on a chroma
+    // technicality forces it onto a saturated slot, which the
+    // re-grade then takes outright: a seventh of the emblem,
+    // tinted-neutral shadow tones, painted vivid primary. Within
+    // a grade the original bar stands — lightness-first pairing
+    // is trustworthy there, and the gate's protection of genuine
+    // scheme colors (the v0.0.141 filigree case) is calibrated
+    // to it.
+    let force_chromatic_at = if mirror_axis.is_some() {
+        MIRRORED_FORCE_CHROMATIC_CHROMA
+    } else {
+        NEUTRAL_SOURCE_CHROMA
+    };
     let neutral_only = src_c < NEUTRAL_SOURCE_CHROMA
         && targets
             .iter()
             .any(|(_, t)| t.chroma < NEUTRAL_TARGET_CHROMA);
-    let chromatic_only = src_c >= NEUTRAL_SOURCE_CHROMA
+    let chromatic_only = src_c >= force_chromatic_at
         && targets
             .iter()
             .any(|(_, t)| t.chroma >= CHROMATIC_TARGET_CHROMA);
@@ -988,6 +1036,12 @@ struct Anchor {
     src: Oklab<f32>,
     tgt: Oklab<f32>,
     rot: Option<(f32, f32)>,
+    /// Fraction of a pixel's offset (lightness shading and
+    /// chroma residue) that survives this anchor's transfer:
+    /// 1 within a mode, suppressed on a re-grade in proportion
+    /// to how far the anchor's lightness moved (see
+    /// TEXTURE_SUPPRESS_PER_MOVE).
+    keep: f32,
 }
 
 impl Anchor {
@@ -1000,7 +1054,13 @@ impl Anchor {
         } else {
             None
         };
-        Anchor { src, tgt, rot }
+        let keep = (1.0 - TEXTURE_SUPPRESS_PER_MOVE * (tgt.l - src.l).abs()).max(TEXTURE_KEEP_MIN);
+        Anchor {
+            src,
+            tgt,
+            rot,
+            keep,
+        }
     }
 
     /// This anchor's full recolor of one pixel: the target color
@@ -1018,13 +1078,21 @@ impl Anchor {
         let db = p.b - self.src.b;
         let (oa, ob) = match self.rot {
             Some((c, s)) => (
-                OFFSET_RESIDUE * (c * da - s * db),
-                OFFSET_RESIDUE * (s * da + c * db),
+                OFFSET_RESIDUE * self.keep * (c * da - s * db),
+                OFFSET_RESIDUE * self.keep * (s * da + c * db),
             ),
-            None => (OFFSET_RESIDUE * da, OFFSET_RESIDUE * db),
+            None => (
+                OFFSET_RESIDUE * self.keep * da,
+                OFFSET_RESIDUE * self.keep * db,
+            ),
         };
+        // The pixel's lightness offset is pulled toward the
+        // anchor by the same keep factor before the remap carries
+        // it across: shading designed for the old ground arrives
+        // muted on the new one (see TEXTURE_SUPPRESS_PER_MOVE).
+        let shaded_l = self.src.l + (p.l - self.src.l) * self.keep;
         Oklab {
-            l: remap_lightness(p.l, self.src.l, self.tgt.l),
+            l: remap_lightness(shaded_l, self.src.l, self.tgt.l),
             a: self.tgt.a + oa,
             b: self.tgt.b + ob,
         }
@@ -1074,7 +1142,24 @@ fn build_anchors(
         anchors.push(Anchor::new(cluster.lab, target));
     }
 
-    // Pin the extremes: black stays black, white stays white.
+    // Pin the extremes — within a mode only. The pins are
+    // identity anchors: black stays black, white stays white,
+    // whatever the theme's darkest and lightest slots are. On a
+    // re-grade they have no meaning: there is no identity extreme
+    // in the new grade for them to stand for, and every target a
+    // pin could take is wrong for the pixels it governs. Pinned
+    // to black, a near-black vignette pixel — the *field,
+    // shaded* — tears against its field anchor re-grading to the
+    // new ground (the ragged gray band of the first light
+    // renders); re-anchored to the lightest re-graded target, a
+    // white pin paints the linework's specular highlights with
+    // the field's color and cliffs against the ink anchor across
+    // a few hundredths of lightness (a speckled rim). On a flip
+    // the extreme clusters carry their own tails instead:
+    // `remap_lightness` is monotone and slope-capped, so a
+    // highlight above the ink cluster lands above the ink target
+    // and a shadow below the field cluster lands below the field
+    // target — each extreme stays in its own role, shaded.
     let black = Oklab {
         l: 0.0,
         a: 0.0,
@@ -1085,8 +1170,10 @@ fn build_anchors(
         a: 0.0,
         b: 0.0,
     };
-    anchors.push(Anchor::new(black, black));
-    anchors.push(Anchor::new(white, white));
+    if !regrade.iter().any(|&g| g) {
+        anchors.push(Anchor::new(black, black));
+        anchors.push(Anchor::new(white, white));
+    }
     anchors
 }
 
@@ -2131,6 +2218,79 @@ mod tests {
         );
         let legacy = recolor_with_assignments(&grad, &clusters, &assignments, &theme, false);
         assert_eq!(auto, legacy);
+    }
+
+    #[test]
+    fn mirrored_pairing_keeps_tinted_neutrals_structural() {
+        // The emblem's shadow tones, verbatim from a cold-start
+        // extraction under Noctalia Light: a seventh of the
+        // picture at C 0.034–0.036 — a whisper of purple tint
+        // over a structural tone. Mirrored pairing under the old
+        // forcing bar handed them to the primary, and the
+        // re-grade painted them vivid indigo across the field.
+        // A tinted neutral pairs by role: the field family.
+        let tinted = PaletteColor {
+            lab: Oklab {
+                l: 0.148,
+                a: 0.0232,
+                b: -0.0276,
+            },
+            weight: 0.075,
+        };
+        let mirrored = assign_slots_mirrored(&[tinted], &noctalia_light(), true);
+        assert_eq!(
+            slot_role(&mirrored[0]),
+            SlotRole::Field,
+            "tinted neutral took a chromatic slot across a flip: {}",
+            mirrored[0]
+        );
+        // A genuinely chromatic color keeps the gate's
+        // protection across a flip: it is still forced onto the
+        // theme's chromatic slots, never a tinted text slot.
+        let vivid = PaletteColor {
+            lab: Oklab {
+                l: 0.388,
+                a: 0.032,
+                b: -0.099,
+            },
+            weight: 0.017,
+        };
+        let mirrored = assign_slots_mirrored(&[vivid], &noctalia_light(), true);
+        let tgt = rgb_to_oklch(&Rgb(noctalia_light().slot_rgb(&mirrored[0]).unwrap()));
+        assert!(
+            tgt.chroma >= CHROMATIC_TARGET_CHROMA,
+            "vivid color stranded on a near-neutral slot across a flip: {} (C {:.3})",
+            mirrored[0],
+            tgt.chroma
+        );
+    }
+
+    #[test]
+    fn flip_vignette_tail_follows_the_field_not_the_black_pin() {
+        // A graphic whose darkest mass is pure black — the
+        // vignette tail of a dark field. On a flip the tail is
+        // the field, shaded: it must land near the re-graded
+        // field, not torn toward the identity black pin (the
+        // ragged mid-gray band of the first light renders).
+        let colors: [[u8; 3]; 3] = [[11, 7, 13], [0, 0, 0], [192, 192, 200]];
+        let img = block_image(&colors, 24);
+        let clusters = extract_source_palette(&img);
+        let theme = noctalia_light();
+        let assignments = assign_slots_mirrored(&clusters, &theme, true);
+        let out = recolor_with_assignments_graded(
+            &img,
+            &clusters,
+            &assignments,
+            &theme,
+            Regrade::Full,
+            false,
+        );
+        let black = rgb_to_oklch(&center_pixel(&out, 1, 24));
+        assert!(
+            black.l > 0.6,
+            "vignette tail did not follow the field on a flip: L {:.3}",
+            black.l
+        );
     }
 
     #[test]
