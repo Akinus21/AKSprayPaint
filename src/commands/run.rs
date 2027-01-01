@@ -30,6 +30,7 @@ pub fn run(
     no_cache: bool,
     output_dir: Option<&str>,
     no_apply: bool,
+    regrade: recolor::Regrade,
 ) -> Result<(), String> {
     let wp_path = if let Some(path) = wp_override {
         Path::new(path).to_path_buf()
@@ -75,11 +76,11 @@ pub fn run(
     }
 
     eprintln!("Recoloring wallpaper to match theme ({})...", hash);
-    recolor_into(&wp_path, &hash, verbose, out_dir, no_apply).map(|_| ())
+    recolor_into(&wp_path, &hash, verbose, out_dir, no_apply, regrade).map(|_| ())
 }
 
 pub fn apply_recolor(wp_path: &std::path::Path, hash: &str, verbose: bool) -> Result<(), String> {
-    recolor_into(wp_path, hash, verbose, None, false).map(|_| ())
+    recolor_into(wp_path, hash, verbose, None, false, recolor::Regrade::Auto).map(|_| ())
 }
 
 /// Recolor the wallpaper, cache it, optionally drop a copy into
@@ -92,6 +93,7 @@ pub fn recolor_into(
     verbose: bool,
     output_dir: Option<&Path>,
     no_apply: bool,
+    regrade: recolor::Regrade,
 ) -> Result<PathBuf, String> {
     let img = image::open(wp_path).map_err(|e| format!("failed to load image: {}", e))?;
     let rgb_img = img.to_rgb8();
@@ -118,11 +120,12 @@ pub fn recolor_into(
             "derived"
         }
     );
-    let recolored = recolor::recolor_with_assignments(
+    let recolored = recolor::recolor_with_assignments_graded(
         &rgb_img,
         &clusters,
         &resolution.assignments,
         &theme_data,
+        regrade,
         verbose,
     );
 

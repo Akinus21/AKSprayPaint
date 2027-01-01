@@ -38,6 +38,14 @@ enum Command {
         /// Do not set the wallpaper after recoloring, only write the file
         #[arg(long)]
         no_apply: bool,
+        /// Mode-flip re-grading: when the theme's mode (dark/light)
+        /// disagrees with the wallpaper's own, "auto" re-grades
+        /// graphic images in full and leaves photographs ungraded,
+        /// "full"/"field" force a treatment for any image, and
+        /// "off" never re-grades (the legacy behavior: lightness
+        /// is preserved)
+        #[arg(long, value_parser = ["auto", "full", "field", "off"], default_value = "auto")]
+        regrade: String,
     },
     /// Watch for noctalia theme changes and automatically recolor wallpaper
     Watch {
@@ -126,12 +134,19 @@ fn main() -> Result<(), String> {
             no_cache,
             output_dir,
             no_apply,
+            regrade,
         } => commands::run::run(
             wallpaper.as_deref(),
             verbose,
             no_cache,
             output_dir.as_deref(),
             no_apply,
+            match regrade.as_str() {
+                "full" => utils::recolor::Regrade::Full,
+                "field" => utils::recolor::Regrade::FieldOnly,
+                "off" => utils::recolor::Regrade::Off,
+                _ => utils::recolor::Regrade::Auto,
+            },
         ),
         Command::Watch { wallpaper } => commands::watch::watch(wallpaper.as_deref()),
         Command::Icons { sub } => match sub {

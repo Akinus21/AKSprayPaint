@@ -83,9 +83,19 @@ pub fn read_theme() -> Result<(NoctaliaTheme, String), String> {
     Ok((theme, content))
 }
 
+/// Render-rules epoch, folded into the theme hash. The hash keys
+/// the render cache, so it must change when the transfer rules
+/// change what a given theme content renders — otherwise the cache
+/// would serve a previous ruleset's render as current (a legacy
+/// no-regrade render under a light theme is exactly the dark
+/// wallpaper the re-grade exists to fix). Epoch 1: mode-aware
+/// re-grading.
+const RENDER_RULES_EPOCH: u32 = 1;
+
 pub fn theme_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
+    hasher.update(format!(":aksp-rules-{}", RENDER_RULES_EPOCH).as_bytes());
     hex::encode(&hasher.finalize()[..4])
 }
 

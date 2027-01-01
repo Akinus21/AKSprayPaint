@@ -79,6 +79,46 @@
 //! 5. **Extremes are pinned.** Synthetic black→black and white→white
 //!    anchors keep near-black near-black and near-white near-white,
 //!    whatever the theme's darkest and lightest slots are.
+//! 6. **Mode flips re-grade.** Steps 3–4 preserve the image's tonal
+//!    grade *within* a mode: a dark wallpaper recolored into another
+//!    dark theme stays dark, as it should. But when the incoming
+//!    theme's mode disagrees with the image's own — a dark wallpaper
+//!    under a light theme — preserving lightness is precisely the
+//!    bug: the accents adopt the light palette while the picture
+//!    itself stays dark, a dark image wearing light-theme colors.
+//!    On a flip, designated anchors stop relighting and take their
+//!    slot's theme color outright — hue, chroma *and* lightness —
+//!    so the field lands on the theme's field lightness and the
+//!    linework on its ink lightness: the picture is redrawn in the
+//!    incoming scheme's tonal design, not just its hues. Shading
+//!    survives through the transfer's lightness remap (see
+//!    `remap_lightness`): each pixel's offset from its anchor is
+//!    carried across, compressed toward whichever extreme the
+//!    anchor moved to, never expanded, never sign-flipped — a
+//!    highlight stays a highlight, a shadow stays a shadow, on the
+//!    new ground. How much of the picture re-grades depends on the
+//!    image kind: a graphic/emblem image (flat color masses, tight
+//!    clusters) re-grades in full — every slot is a designed color
+//!    and the scheme is self-consistent, and a graphic's clusters
+//!    are its regions, so redrawing them redraws the picture. A
+//!    photograph does not re-grade under `auto`: its clusters are
+//!    not regions — the field-slot centers thread through the
+//!    subject — so even a field-only lift bleeds the new ground
+//!    across faces (measured; see `regrade_plan`). `field` and
+//!    `full` remain available as explicit user choices for a photo
+//!    whose owner wants the lift anyway. The kind is measured, not
+//!    guessed (see `cluster_tightness`), and the `Regrade` setting
+//!    lets the user override the measurement or switch re-grading
+//!    off entirely. Assignment
+//!    has a matching flip case: when the *anchor* theme's mode
+//!    disagrees with the image's (a cold start under the incoming
+//!    theme, with no outgoing snapshot), lightness-first pairing
+//!    would hand the dark field to a dark *ink* slot — the pairing
+//!    itself encodes the old grade — so the assignment cost
+//!    mirrors cluster lightness around the anchor's ground–ink
+//!    axis and the field pairs with the field slot by role (see
+//!    `assign_slots_mirrored`). The stateful resolver decides when
+//!    that applies; direct assignment never mirrors.
 //!
 //! Failure modes this design replaces: absolute anchor mapping
 //! (v0.0.139) reassigned each pixel's lightness *from the palette*,
@@ -229,6 +269,185 @@ const FIELD_SHARPNESS: f32 = 2.0;
 
 const EPSILON: f32 = 1e-6;
 
+/// A scheme's mode, read off the scheme itself: the surface slot is
+/// the ground and the on_surface slot is the ink on it, so whichever
+/// is lighter states the mode — no settings file, no metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+/// The mode of a theme, from its own ground/ink pair.
+pub fn theme_mode(theme: &NoctaliaTheme) -> ThemeMode {
+    let ground = rgb_to_oklab(&Rgb(theme.surface)).l;
+    let ink = rgb_to_oklab(&Rgb(theme.on_surface)).l;
+    if ground > ink {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    }
+}
+
+/// The image's own mode: the lightness of its middle pixel mass
+/// (the weight-median cluster lightness). The field dominates any
+/// real wallpaper's mass, so the median sits on the field's side of
+/// the axis; a lone mid-tone has no field, but it also has no
+/// linework whose roles could invert, and the median still states
+/// its grade honestly.
+pub fn image_mode(clusters: &[PaletteColor]) -> ThemeMode {
+    if clusters.is_empty() {
+        return ThemeMode::Dark;
+    }
+    let mut by_l: Vec<&PaletteColor> = clusters.iter().collect();
+    by_l.sort_by(|a, b| a.lab.l.partial_cmp(&b.lab.l).unwrap());
+    let total: f32 = by_l.iter().map(|c| c.weight).sum();
+    let mut acc = 0.0f32;
+    let mut median = by_l[by_l.len() - 1].lab.l;
+    for c in &by_l {
+        acc += c.weight;
+        if acc >= total * 0.5 {
+            median = c.lab.l;
+            break;
+        }
+    }
+    if median >= 0.5 {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    }
+}
+
+/// What kind of image this is, for re-grading: a graphic/emblem
+/// image is built from flat color masses and can be redrawn in a
+/// flipped scheme wholesale; a photograph's continuous tones may
+/// only re-grade at the field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    Graphic,
+    Photo,
+}
+
+/// How mode-flip re-grading engages (step 6 of the module docs).
+/// `Auto` measures the image kind: graphics re-grade in full,
+/// photographs not at all (their clusters are not regions; see
+/// `regrade_plan`). `Full` and `FieldOnly` force a treatment for
+/// any image; `Off` is the legacy behavior — lightness is always
+/// preserved, whatever the modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Regrade {
+    Auto,
+    Full,
+    FieldOnly,
+    Off,
+}
+
+/// A slot's tonal role, by name (the same role-by-name principle as
+/// `slot_tier`): the surface family is the picture's ground, the
+/// on_ family is the ink drawn on a ground or container, and the
+/// remaining slots (primary, the secondary/tertiary and error
+/// families) are accents — identity colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotRole {
+    Field,
+    Line,
+    Accent,
+}
+
+fn slot_role(name: &str) -> SlotRole {
+    if name == "surface" || name == "surface_variant" {
+        SlotRole::Field
+    } else if name.starts_with("error") || name.starts_with("on_error") {
+        SlotRole::Accent
+    } else if name.starts_with("on_") {
+        SlotRole::Line
+    } else {
+        SlotRole::Accent
+    }
+}
+
+/// Histogram bins within this Oklab distance of their cluster
+/// center count as *on* the color — the flatness measure behind
+/// the graphic/photo distinction.
+const TIGHTNESS_RADIUS: f32 = 0.03;
+/// An image is graphic when at least this share of its pixels sit
+/// on a cluster color. Calibrated on Gabriel's real inputs
+/// (measured 2026-12-31, extraction bins vs centers): the emblem
+/// wallpaper 0.906 and the emblem alone 0.818, against photographs
+/// at 0.557 and 0.478 — the threshold sits in the empty band
+/// between the two families, biased toward the photo side, because
+/// the failure directions are asymmetric: a graphic misread as a
+/// photo merely under-grades (visible, and the user can force
+/// `full`), while a photo misread as a graphic is re-graded in
+/// full and stops reading as a photograph.
+const GRAPHIC_TIGHTNESS_MIN: f32 = 0.70;
+
+/// The share of the image's pixels whose histogram bin sits within
+/// TIGHTNESS_RADIUS of a cluster center — how much of the picture
+/// is flat color mass, as opposed to continuous tone spread
+/// between centers.
+pub fn cluster_tightness(input: &RgbImage, clusters: &[PaletteColor]) -> f32 {
+    if clusters.is_empty() {
+        return 0.0;
+    }
+    let bins = histogram_bins(input);
+    let total: f64 = bins.iter().map(|(_, n)| n).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let r2 = TIGHTNESS_RADIUS * TIGHTNESS_RADIUS;
+    let tight: f64 = bins
+        .iter()
+        .filter(|(p, _)| {
+            clusters
+                .iter()
+                .map(|c| oklab_dist2(p, &c.lab))
+                .fold(f32::MAX, f32::min)
+                <= r2
+        })
+        .map(|(_, n)| n)
+        .sum();
+    (tight / total) as f32
+}
+
+/// Classify an image as graphic or photographic by cluster
+/// tightness (see GRAPHIC_TIGHTNESS_MIN for the calibration).
+pub fn image_kind(input: &RgbImage, clusters: &[PaletteColor]) -> ImageKind {
+    if cluster_tightness(input, clusters) >= GRAPHIC_TIGHTNESS_MIN {
+        ImageKind::Graphic
+    } else {
+        ImageKind::Photo
+    }
+}
+
+/// Carry a pixel's lightness from its anchor's source lightness to
+/// its anchor's target lightness. The anchor point itself lands
+/// exactly on the target; offsets keep their sign and are scaled
+/// by the headroom ratio in their direction, capped at 1 — shading
+/// is preserved or compressed toward the extreme the anchor moved
+/// to, never expanded (a dark field's ±0.05 vignette must not
+/// become a light field's ±0.35 gradient) and never reflected (a
+/// lit surface stays lit from the same side). When source and
+/// target lightness coincide — every same-mode recolor, where the
+/// target was relit to the source — the map is the identity, so
+/// this one function serves both the legacy transfer and the
+/// re-grade.
+fn remap_lightness(p_l: f32, src_l: f32, tgt_l: f32) -> f32 {
+    let d = p_l - src_l;
+    let slope = if d >= 0.0 {
+        if src_l >= 1.0 - EPSILON {
+            1.0
+        } else {
+            ((1.0 - tgt_l) / (1.0 - src_l)).min(1.0)
+        }
+    } else if src_l <= EPSILON {
+        1.0
+    } else {
+        (tgt_l / src_l).min(1.0)
+    };
+    (tgt_l + d * slope).clamp(0.0, 1.0)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PaletteColor {
     pub lab: Oklab<f32>,
@@ -249,6 +468,8 @@ pub fn recolor_wallpaper(input: &RgbImage, theme: &NoctaliaTheme, verbose: bool)
 /// theme's color for its assigned slot. This is Gabriel's switch
 /// step: extract, map to the (outgoing) theme's slots, map the new
 /// theme's colors to the same slots, recolor in the same places.
+/// Legacy transfer rules: lightness is always preserved (no
+/// re-grading, whatever the modes).
 pub fn recolor_with_assignments(
     input: &RgbImage,
     clusters: &[PaletteColor],
@@ -256,7 +477,24 @@ pub fn recolor_with_assignments(
     target: &NoctaliaTheme,
     verbose: bool,
 ) -> RgbImage {
-    let anchors = build_anchors(clusters, assignments, target, verbose);
+    recolor_with_assignments_graded(input, clusters, assignments, target, Regrade::Off, verbose)
+}
+
+/// As `recolor_with_assignments`, with mode-flip re-grading under
+/// the given setting (step 6 of the module docs): when the image's
+/// mode and the target theme's mode disagree, the anchors the
+/// setting designates take their slot colors outright instead of
+/// relighting to the source lightness.
+pub fn recolor_with_assignments_graded(
+    input: &RgbImage,
+    clusters: &[PaletteColor],
+    assignments: &[String],
+    target: &NoctaliaTheme,
+    regrade: Regrade,
+    verbose: bool,
+) -> RgbImage {
+    let plan = regrade_plan(input, clusters, assignments, target, regrade, verbose);
+    let anchors = build_anchors(clusters, assignments, target, &plan, verbose);
 
     let (width, height) = input.dimensions();
     let mut output = RgbImage::new(width, height);
@@ -267,6 +505,86 @@ pub fn recolor_with_assignments(
     }
 
     output
+}
+
+/// Decide, per cluster, whether its anchor re-grades (takes the
+/// slot's theme color outright) under the given setting. All-false
+/// unless the image's mode and the target theme's mode disagree —
+/// re-grading is a mode-flip behavior only; within a mode the
+/// relight rule stands untouched.
+fn regrade_plan(
+    input: &RgbImage,
+    clusters: &[PaletteColor],
+    assignments: &[String],
+    target: &NoctaliaTheme,
+    regrade: Regrade,
+    verbose: bool,
+) -> Vec<bool> {
+    let none = vec![false; clusters.len()];
+    if regrade == Regrade::Off {
+        return none;
+    }
+    let img_mode = image_mode(clusters);
+    let th_mode = theme_mode(target);
+    if img_mode == th_mode {
+        if verbose {
+            eprintln!(
+                "regrade: image {:?}, theme {:?} — same mode, no re-grade",
+                img_mode, th_mode
+            );
+        }
+        return none;
+    }
+    // Under Auto a photograph does not re-grade at all. The
+    // field-only treatment was tried first and measured on a real
+    // photo (the Dec 31 calibration set): in cluster space a
+    // photo's field-slot clusters are not its background — the
+    // same centers thread through the subject (skin highlights,
+    // eyes, clothing), so lifting them bleeds the new ground
+    // across faces and the picture solarizes. Cluster space is
+    // not region space; there is no slot subset that isolates a
+    // photo's background. A graphic's clusters ARE its regions,
+    // which is why full re-grading is safe there and only there.
+    // FieldOnly remains as the explicit user choice for a photo
+    // whose owner wants the background lift anyway.
+    let field_only = match regrade {
+        Regrade::Full => false,
+        Regrade::FieldOnly => true,
+        Regrade::Auto => {
+            if image_kind(input, clusters) == ImageKind::Photo {
+                if verbose {
+                    eprintln!(
+                        "regrade: image {:?}, theme {:?} — mode flip, but the image is \
+                         photographic; auto leaves photographs ungraded (force with \
+                         --regrade field/full)",
+                        img_mode, th_mode
+                    );
+                }
+                return none;
+            }
+            false
+        }
+        Regrade::Off => unreachable!(),
+    };
+    let plan: Vec<bool> = assignments
+        .iter()
+        .map(|slot| !field_only || slot_role(slot) == SlotRole::Field)
+        .collect();
+    if verbose {
+        eprintln!(
+            "regrade: image {:?}, theme {:?} — mode flip; {} ({} of {} anchors re-grade)",
+            img_mode,
+            th_mode,
+            if field_only {
+                "field slots only"
+            } else {
+                "full"
+            },
+            plan.iter().filter(|&&g| g).count(),
+            plan.len()
+        );
+    }
+    plan
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +610,12 @@ impl Rng {
     }
 }
 
-pub fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
+/// The image's quantized Oklab histogram: bin centers (the mean
+/// color of each bin's pixels) with pixel counts, in deterministic
+/// order. Extraction clusters these bins, and the graphic/photo
+/// classification measures the image against the same bins, so
+/// both must come from one binning.
+fn histogram_bins(input: &RgbImage) -> Vec<(Oklab<f32>, f64)> {
     let (w, h) = input.dimensions();
     let small = if w.max(h) > EXTRACT_MAX_DIM {
         let scale = EXTRACT_MAX_DIM as f32 / w.max(h) as f32;
@@ -320,22 +643,29 @@ pub fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
         e.2 += lab.b as f64;
         e.3 += 1;
     }
+    bins.values()
+        .map(|&(sl, sa, sb, n)| {
+            let n = n as f64;
+            (
+                Oklab {
+                    l: (sl / n) as f32,
+                    a: (sa / n) as f32,
+                    b: (sb / n) as f32,
+                },
+                n,
+            )
+        })
+        .collect()
+}
+
+pub fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
+    let bins = histogram_bins(input);
     if bins.is_empty() {
         return Vec::new();
     }
 
-    let pts: Vec<Oklab<f32>> = bins
-        .values()
-        .map(|&(sl, sa, sb, n)| {
-            let n = n as f64;
-            Oklab {
-                l: (sl / n) as f32,
-                a: (sa / n) as f32,
-                b: (sb / n) as f32,
-            }
-        })
-        .collect();
-    let wts: Vec<f64> = bins.values().map(|&(_, _, _, n)| n as f64).collect();
+    let pts: Vec<Oklab<f32>> = bins.iter().map(|(p, _)| *p).collect();
+    let wts: Vec<f64> = bins.iter().map(|(_, n)| *n).collect();
     let total: f64 = wts.iter().sum();
 
     // Split the histogram into neutrals and chromatics and cluster
@@ -510,10 +840,43 @@ fn theme_targets(theme: &NoctaliaTheme) -> Vec<(&'static str, Oklch<f32>)> {
 /// the caller may cache it and repaint with any other theme's colors
 /// for the same slots.
 pub fn assign_slots(clusters: &[PaletteColor], anchor: &NoctaliaTheme) -> Vec<String> {
+    assign_slots_mirrored(clusters, anchor, false)
+}
+
+/// Assign clusters to the anchor theme's slots, optionally with
+/// the lightness term mirrored. Mirroring applies when the image's
+/// mode disagrees with the anchor theme's mode (the stateful
+/// resolver decides; see `slotmap::resolve`): the cluster's
+/// lightness is reflected around the anchor's ground–ink axis —
+/// L(surface) + L(on_surface) — before costs are compared, so the
+/// picture's dark field is cost-closest to the anchor's *field*
+/// slot rather than to whichever ink slot happens to sit at its
+/// lightness. Without it, a cold start under an opposite-mode
+/// theme pairs roles by raw lightness and encodes the old grade
+/// into the slot map itself, where no painting rule can undo it.
+/// The reflection is clamped to the anchor's own ground–ink
+/// range: a source field darker than anything in the anchor maps
+/// to the anchor's ground exactly, not past it — the anchor has
+/// no roles beyond its own ground and ink (unclamped, the emblem's
+/// field overshoots to L 1.0 and pairs with on_primary, a sibling
+/// light-neutral, instead of with surface). Chroma and hue terms
+/// are unmirrored — only the tonal axis inverts in a mode flip.
+pub fn assign_slots_mirrored(
+    clusters: &[PaletteColor],
+    anchor: &NoctaliaTheme,
+    mirror: bool,
+) -> Vec<String> {
     let targets = theme_targets(anchor);
+    let axis = if mirror {
+        let ground = rgb_to_oklab(&Rgb(anchor.surface)).l;
+        let ink = rgb_to_oklab(&Rgb(anchor.on_surface)).l;
+        Some((ground + ink, ground.min(ink), ground.max(ink)))
+    } else {
+        None
+    };
     clusters
         .iter()
-        .map(|c| targets[assign_slot(c, &targets)].0.to_string())
+        .map(|c| targets[assign_slot(c, &targets, axis)].0.to_string())
         .collect()
 }
 
@@ -539,9 +902,22 @@ pub fn assign_slots(clusters: &[PaletteColor], anchor: &NoctaliaTheme) -> Vec<St
 ///   all (a scheme whose only eligible slot is a minor one) —
 ///   prominence orders the scheme's roles, it does not strand a
 ///   color.
-fn assign_slot(cluster: &PaletteColor, targets: &[(&'static str, Oklch<f32>)]) -> usize {
+fn assign_slot(
+    cluster: &PaletteColor,
+    targets: &[(&'static str, Oklch<f32>)],
+    mirror_axis: Option<(f32, f32, f32)>,
+) -> usize {
     let src = Oklch::from_color(cluster.lab);
     let src_c = src.chroma;
+    // The lightness the cost compares: the cluster's own, or its
+    // reflection around the anchor's ground–ink axis when the
+    // caller is pairing across a mode flip (see
+    // assign_slots_mirrored). The gates below still judge the
+    // cluster's real chroma — only the tonal position mirrors.
+    let src_l = match mirror_axis {
+        Some((axis, lo, hi)) => (axis - src.l).clamp(lo, hi),
+        None => src.l,
+    };
     let neutral_only = src_c < NEUTRAL_SOURCE_CHROMA
         && targets
             .iter()
@@ -562,7 +938,7 @@ fn assign_slot(cluster: &PaletteColor, targets: &[(&'static str, Oklch<f32>)]) -
         }
         let dh = hue_dist(src.hue, tgt.hue) / 180.0;
         let gate = (src_c / 0.08).min(1.0) * (tgt.chroma / 0.08).min(1.0);
-        let cost = COST_W_LIGHTNESS * (src.l - tgt.l).abs()
+        let cost = COST_W_LIGHTNESS * (src_l - tgt.l).abs()
             + COST_W_CHROMA * (src_c - tgt.chroma).abs()
             + COST_W_HUE * dh * gate;
         if best_relaxed.is_none_or(|(_, c)| cost < c) {
@@ -628,14 +1004,16 @@ impl Anchor {
     }
 
     /// This anchor's full recolor of one pixel: the target color
-    /// itself, at the pixel's lightness, plus OFFSET_RESIDUE of the
-    /// pixel's chroma-plane offset from the source, rotated into
-    /// the target's hue frame. The pixel's hue and chroma *are*
-    /// the target's; only a fifth of its variation around the
-    /// anchor survives, as texture. A pixel sitting on the source
-    /// maps to the target exactly.
+    /// itself, at the pixel's lightness carried across the
+    /// anchor's lightness move (see `remap_lightness` — the
+    /// identity when the target was relit to the source, a
+    /// re-grade when it was taken outright), plus OFFSET_RESIDUE
+    /// of the pixel's chroma-plane offset from the source,
+    /// rotated into the target's hue frame. The pixel's hue and
+    /// chroma *are* the target's; only a fifth of its variation
+    /// around the anchor survives, as texture. A pixel sitting on
+    /// the source maps to the target exactly.
     fn candidate(&self, p: &Oklab<f32>) -> Oklab<f32> {
-        let dl = p.l - self.src.l;
         let da = p.a - self.src.a;
         let db = p.b - self.src.b;
         let (oa, ob) = match self.rot {
@@ -646,7 +1024,7 @@ impl Anchor {
             None => (OFFSET_RESIDUE * da, OFFSET_RESIDUE * db),
         };
         Oklab {
-            l: self.tgt.l + dl,
+            l: remap_lightness(p.l, self.src.l, self.tgt.l),
             a: self.tgt.a + oa,
             b: self.tgt.b + ob,
         }
@@ -657,23 +1035,34 @@ fn build_anchors(
     clusters: &[PaletteColor],
     assignments: &[String],
     target_theme: &NoctaliaTheme,
+    regrade: &[bool],
     verbose: bool,
 ) -> Vec<Anchor> {
     let mut anchors: Vec<Anchor> = Vec::with_capacity(clusters.len() + 2);
 
-    for (cluster, slot) in clusters.iter().zip(assignments.iter()) {
+    for (i, (cluster, slot)) in clusters.iter().zip(assignments.iter()).enumerate() {
         let src_lch = Oklch::from_color(cluster.lab);
         let tgt_rgb = target_theme.slot_rgb(slot).unwrap_or(target_theme.primary);
         let tgt = rgb_to_oklch(&Rgb(tgt_rgb));
-        let target = relight_target(&tgt, cluster);
+        // A re-grading anchor takes the slot's theme color
+        // outright — its own lightness included (module docs,
+        // step 6); any other anchor relights the theme color to
+        // the source's lightness, as always.
+        let graded = regrade.get(i).copied().unwrap_or(false);
+        let target = if graded {
+            Oklab::from_color(gamut_clamp(tgt))
+        } else {
+            relight_target(&tgt, cluster)
+        };
         if verbose {
             eprintln!(
-                "palette: w={:5.1}% L:{:.3} C:{:.3} H:{:.0}° -> {} (relit L:{:.3} C:{:.3} H:{:.0}°)",
+                "palette: w={:5.1}% L:{:.3} C:{:.3} H:{:.0}° -> {} ({} L:{:.3} C:{:.3} H:{:.0}°)",
                 cluster.weight * 100.0,
                 src_lch.l,
                 src_lch.chroma,
                 src_lch.hue.into_positive_degrees(),
                 slot,
+                if graded { "re-graded" } else { "relit" },
                 target.l,
                 {
                     let t = Oklch::from_color(target);
@@ -1510,6 +1899,262 @@ mod tests {
             distinct.len() >= steps as usize - 4,
             "ramp collapsed: only {} distinct outputs",
             distinct.len()
+        );
+    }
+
+    /// Gruvbox Light — the light counterpart of the desktop's
+    /// Gruvbox: cream field, dark ink, olive primary.
+    fn gruvbox_light() -> NoctaliaTheme {
+        NoctaliaTheme {
+            primary: [152, 151, 26],
+            on_primary: [251, 241, 199],
+            surface: [251, 241, 199],
+            on_surface: [60, 56, 54],
+            surface_variant: [235, 219, 178],
+            on_surface_variant: [124, 111, 100],
+            error: [204, 36, 29],
+        }
+    }
+
+    /// The builtin Noctalia theme's light variant: pale lavender
+    /// field, deep indigo ink and primary.
+    fn noctalia_light() -> NoctaliaTheme {
+        NoctaliaTheme {
+            primary: [80, 88, 177],
+            on_primary: [240, 239, 247],
+            surface: [220, 221, 234],
+            on_surface: [41, 43, 69],
+            surface_variant: [207, 210, 228],
+            on_surface_variant: [65, 71, 101],
+            error: [165, 60, 89],
+        }
+    }
+
+    #[test]
+    fn theme_mode_reads_the_scheme_itself() {
+        assert_eq!(theme_mode(&purple_haze()), ThemeMode::Dark);
+        assert_eq!(theme_mode(&rose_pine()), ThemeMode::Dark);
+        assert_eq!(theme_mode(&gruvbox()), ThemeMode::Dark);
+        assert_eq!(theme_mode(&gruvbox_light()), ThemeMode::Light);
+        assert_eq!(theme_mode(&noctalia_light()), ThemeMode::Light);
+    }
+
+    #[test]
+    fn remap_lightness_is_identity_without_a_move() {
+        for l in [0.0f32, 0.13, 0.37, 0.5, 0.83, 1.0] {
+            for a in [0.0f32, 0.13, 0.5, 0.88, 1.0] {
+                let got = remap_lightness(l, a, a);
+                assert!((got - l).abs() < 1e-6, "identity failed: {} at {}", l, a);
+            }
+        }
+    }
+
+    #[test]
+    fn remap_lightness_lands_the_anchor_and_never_expands() {
+        // (source anchor, target anchor) pairs from both flip
+        // directions: dark field -> light field, silver -> ink.
+        for (src, tgt) in [(0.13f32, 0.88f32), (0.85, 0.28), (0.5, 0.95), (0.5, 0.05)] {
+            assert!((remap_lightness(src, src, tgt) - tgt).abs() < 1e-6);
+            let mut prev = remap_lightness(0.0, src, tgt);
+            for i in 1..=20 {
+                let p = i as f32 / 20.0;
+                let got = remap_lightness(p, src, tgt);
+                assert!(
+                    got >= prev - 1e-6,
+                    "not monotonic at {} ({} -> {})",
+                    p,
+                    src,
+                    tgt
+                );
+                assert!(
+                    (got - tgt).abs() <= (p - src).abs() + 1e-6,
+                    "offset expanded: {} -> {} around {} -> {}",
+                    p,
+                    got,
+                    src,
+                    tgt
+                );
+                assert!((0.0..=1.0).contains(&got));
+                prev = got;
+            }
+        }
+    }
+
+    #[test]
+    fn tightness_separates_blocks_from_gradients() {
+        // Flat blocks: every pixel sits on a cluster color.
+        let blocks = block_image(&[[11, 7, 13], [192, 192, 200], [168, 224, 0]], 32);
+        let clusters = extract_source_palette(&blocks);
+        assert_eq!(image_kind(&blocks, &clusters), ImageKind::Graphic);
+        // A smooth multi-hue gradient: continuous tone, spread
+        // between any 16 centers a clustering can offer.
+        let grad = RgbImage::from_fn(256, 256, |x, y| {
+            let t = x as f32 / 255.0;
+            let s = y as f32 / 255.0;
+            Rgb([
+                (255.0 * t) as u8,
+                (255.0 * s) as u8,
+                (255.0 * (1.0 - t) * s) as u8,
+            ])
+        });
+        let clusters = extract_source_palette(&grad);
+        assert_eq!(image_kind(&grad, &clusters), ImageKind::Photo);
+    }
+
+    #[test]
+    fn mirrored_assignment_pairs_field_with_field() {
+        // The emblem's dark field and silver linework, cold-started
+        // against a LIGHT theme. Unmirrored, lightness-first
+        // pairing hands the field to a dark ink slot (the pairing
+        // encodes the old grade); mirrored, the field pairs with
+        // the theme's field family.
+        let colors: [[u8; 3]; 3] = [[11, 7, 13], [192, 192, 200], [168, 224, 0]];
+        let img = block_image(&colors, 24);
+        let clusters = extract_source_palette(&img);
+        let nearest = |c: [u8; 3]| {
+            let lab = rgb_to_oklab(&Rgb(c));
+            clusters
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    oklab_dist2(&lab, &a.lab)
+                        .partial_cmp(&oklab_dist2(&lab, &b.lab))
+                        .unwrap()
+                })
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        let field = nearest(colors[0]);
+        let plain = assign_slots(&clusters, &noctalia_light());
+        assert!(
+            slot_role(&plain[field]) != SlotRole::Field,
+            "unmirrored pairing unexpectedly gave the field a field slot: {}",
+            plain[field]
+        );
+        let mirrored = assign_slots_mirrored(&clusters, &noctalia_light(), true);
+        assert_eq!(
+            slot_role(&mirrored[field]),
+            SlotRole::Field,
+            "mirrored pairing did not give the field a field slot: {}",
+            mirrored[field]
+        );
+    }
+
+    #[test]
+    fn light_flip_regrades_the_emblem_grade() {
+        // Gabriel's case, end to end at block scale: the dark
+        // emblem colors under a light theme. With re-grading the
+        // field comes out LIGHT and the silver linework DARK — the
+        // picture itself changes mode, not just its accents. With
+        // Regrade::Off the field stays dark: the pre-fix behavior,
+        // pinned here so the two can never blur together.
+        let colors: [[u8; 3]; 4] = [
+            [11, 7, 13],     // field
+            [192, 192, 200], // silver linework
+            [168, 224, 0],   // lime inlay
+            [107, 63, 160],  // emblem purple
+        ];
+        let img = block_image(&colors, 24);
+        let clusters = extract_source_palette(&img);
+        let theme = noctalia_light();
+        let assignments = assign_slots_mirrored(&clusters, &theme, true);
+
+        let out = recolor_with_assignments_graded(
+            &img,
+            &clusters,
+            &assignments,
+            &theme,
+            Regrade::Auto,
+            false,
+        );
+        let field = rgb_to_oklch(&center_pixel(&out, 0, 24));
+        assert!(
+            field.l > 0.75,
+            "field did not re-grade to light: L {:.3}",
+            field.l
+        );
+        let silver = rgb_to_oklch(&center_pixel(&out, 1, 24));
+        assert!(
+            silver.l < 0.5,
+            "linework did not re-grade to dark: L {:.3}",
+            silver.l
+        );
+        let inlay = rgb_to_oklch(&center_pixel(&out, 2, 24));
+        let prim = rgb_to_oklch(&Rgb(theme.primary));
+        assert!(
+            hue_dist(inlay.hue, prim.hue) <= 30.0,
+            "inlay did not adopt the light primary: {:.0}° (primary {:.0}°)",
+            inlay.hue.into_positive_degrees(),
+            prim.hue.into_positive_degrees()
+        );
+        assert!(
+            (inlay.l - prim.l).abs() <= 0.18,
+            "inlay did not take the primary's lightness register: {:.3} (primary {:.3})",
+            inlay.l,
+            prim.l
+        );
+
+        let legacy = recolor_with_assignments(&img, &clusters, &assignments, &theme, false);
+        let field = rgb_to_oklch(&center_pixel(&legacy, 0, 24));
+        assert!(
+            field.l < 0.3,
+            "legacy transfer re-graded the field: L {:.3}",
+            field.l
+        );
+    }
+
+    #[test]
+    fn auto_leaves_photographs_ungraded_on_a_flip() {
+        // A continuous-tone image under an opposite-mode theme:
+        // Auto must produce exactly the legacy render — a photo's
+        // clusters are not regions, so no slot subset isolates its
+        // background (see regrade_plan).
+        let grad = RgbImage::from_fn(256, 256, |x, y| {
+            let t = x as f32 / 255.0;
+            let s = y as f32 / 255.0;
+            Rgb([
+                (255.0 * t) as u8,
+                (255.0 * s) as u8,
+                (255.0 * (1.0 - t) * s) as u8,
+            ])
+        });
+        let clusters = extract_source_palette(&grad);
+        let theme = noctalia_light();
+        let assignments = assign_slots_mirrored(&clusters, &theme, true);
+        let auto = recolor_with_assignments_graded(
+            &grad,
+            &clusters,
+            &assignments,
+            &theme,
+            Regrade::Auto,
+            false,
+        );
+        let legacy = recolor_with_assignments(&grad, &clusters, &assignments, &theme, false);
+        assert_eq!(auto, legacy);
+    }
+
+    #[test]
+    fn dark_flip_regrades_a_light_field() {
+        // The mirror direction: a light graphic (cream field, dark
+        // ink, olive accent — Gruvbox Light's own colors) taken to
+        // Purple Haze dark. The field must come out dark.
+        let colors: [[u8; 3]; 3] = [[251, 241, 199], [60, 56, 54], [152, 151, 26]];
+        let img = block_image(&colors, 24);
+        let clusters = extract_source_palette(&img);
+        let assignments = assign_slots_mirrored(&clusters, &purple_haze(), true);
+        let out = recolor_with_assignments_graded(
+            &img,
+            &clusters,
+            &assignments,
+            &purple_haze(),
+            Regrade::Full,
+            false,
+        );
+        let field = rgb_to_oklch(&center_pixel(&out, 0, 24));
+        assert!(
+            field.l < 0.35,
+            "light field did not re-grade to dark: L {:.3}",
+            field.l
         );
     }
 

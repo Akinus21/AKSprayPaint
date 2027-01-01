@@ -47,7 +47,7 @@ use std::path::PathBuf;
 use akspraypaint::NoctaliaTheme;
 
 use crate::utils::cache;
-use crate::utils::recolor::{assign_slots, PaletteColor};
+use crate::utils::recolor::{assign_slots_mirrored, image_mode, theme_mode, PaletteColor};
 
 /// Slot-map state format version. Bump whenever the assignment
 /// rules change: a cached map is a frozen product of the rules
@@ -56,8 +56,11 @@ use crate::utils::recolor::{assign_slots, PaletteColor};
 /// share-only prominence gate, assign the emblem's inlay to error;
 /// the two-axis gate must not inherit that). Maps whose version
 /// differs are ignored and re-derived. Last-palette snapshots are
-/// unaffected — they store palettes, not assignments.
-const STATE_VERSION: u32 = 2;
+/// unaffected — they store palettes, not assignments. (v3:
+/// assignment may mirror lightness when the image's mode and the
+/// anchor's mode disagree — v2 maps derived across a mode flip
+/// pair roles by the old grade and must not be inherited.)
+const STATE_VERSION: u32 = 3;
 /// A stored cluster center must sit this close (Oklab distance) to
 /// the fresh extraction's center at the same position for a cached
 /// slot map to be trusted.
@@ -304,19 +307,29 @@ pub fn resolve(
         }
     }
 
-    let assignments = assign_slots(clusters, &anchor);
+    // Pairing across a mode flip: when the picture's mode and the
+    // anchor's mode disagree (a cold start under an opposite-mode
+    // theme, or a wallpaper whose grade differs from the stored
+    // outgoing palette), raw-lightness pairing hands the field to
+    // an ink slot and freezes the old grade into the map. Mirror
+    // the lightness term so roles pair by role. On the ordinary
+    // switch path the anchor is the outgoing theme in the
+    // picture's own mode, and nothing mirrors.
+    let mirror = image_mode(clusters) != theme_mode(&anchor);
+    let assignments = assign_slots_mirrored(clusters, &anchor, mirror);
     if !wallpaper_hash.is_empty() {
         save_slot_map(wallpaper_hash, &anchor, clusters, &assignments);
     }
     if verbose {
         eprintln!(
-            "slotmap: anchor {} ({}), map derived",
+            "slotmap: anchor {} ({}), map derived{}",
             anchor_hash,
             if outgoing {
                 "outgoing theme, from state"
             } else {
                 "active theme, cold start"
-            }
+            },
+            if mirror { ", lightness mirrored" } else { "" }
         );
     }
     Resolution {
