@@ -341,6 +341,28 @@ const COST_W_HUE: f32 = 0.3;
 /// always have.
 const ACCENT_HUE_FAMILY_DEG: f32 = 60.0;
 
+/// Chroma at or above which a cluster counts as a color-bearing
+/// accent candidate for the primary rescue (see rescue_primary):
+/// comfortably above the neutral bar, below the chroma of a
+/// typical foreign accent family (the cityscape's cyan measures
+/// 0.105–0.13 in Oklch).
+const ACCENT_RESCUE_MIN_CHROMA: f32 = 0.08;
+
+/// The primary counts as present in a picture only when major
+/// clusters carrying it reach this share. Below it, the primary
+/// is a token — a small cluster that took the slot on cost and
+/// whose color the anchor blend then averages away (the Hong
+/// Kong skyline's 1.7% blue cluster, measured live 2027-01-01:
+/// assigned to the primary, invisible in the render).
+const PRIMARY_PRESENCE_SHARE: f32 = 0.03;
+
+/// Hue distance (degrees) at which two source families count as
+/// distinct accent families for the primary rescue: the rescued
+/// family must sit at least this far from the family that owns
+/// the theme's secondary, so the rescue separates families
+/// instead of splitting one.
+const ACCENT_FAMILY_DISTINCT_DEG: f32 = 40.0;
+
 /// Prominence correspondence, the load-bearing constraint on slot
 /// assignment: a *minor* slot (the error family — a rare signal
 /// accent in a scheme) may only receive a genuinely minor picture
@@ -1288,10 +1310,124 @@ pub fn assign_slots_mirrored(
     } else {
         None
     };
-    clusters
+    let mut assigned: Vec<String> = clusters
         .iter()
         .map(|c| targets[assign_slot(c, &targets, axis)].0.to_string())
-        .collect()
+        .collect();
+    rescue_primary(clusters, &targets, &mut assigned);
+    assigned
+}
+
+/// The accent guarantee: the theme's primary is its signature
+/// accent, and a picture with a second accent family must show
+/// it. Cost assignment alone cannot promise that: lightness
+/// dominates the cost, so a picture whose accent families both
+/// sit nearer the theme's secondary hue than its primary (the
+/// synthwave cityscape's cyan and the Hong Kong skyline's lit
+/// blue towers under Purple Haze, both measured live 2027-01-01)
+/// collapses both families into the purple slots and the
+/// primary's share of the picture is zero or a token cluster —
+/// the recolor reads as a one-hue tint of the theme instead of
+/// the theme itself.
+///
+/// The rescue runs only when the primary is effectively absent
+/// (its major-cluster share below PRIMARY_PRESENCE_SHARE; a
+/// token cluster relit to the primary washes out in the anchor
+/// blend and does not count). The family that legitimately owns
+/// the secondary — the prominent chromatic family sitting on
+/// the accent slots within the secondary's hue family — keeps
+/// its slots. The most prominent remaining chromatic family
+/// that is hue-distinct from that owner is reassigned to the
+/// primary, as a family. Clusters on the ground slots are never
+/// taken: a picture's field stays its field, however chromatic
+/// (a blue sky is a ground, not an accent). A genuinely
+/// one-family picture has no distinct second family and keeps
+/// its natural mapping.
+fn rescue_primary(
+    clusters: &[PaletteColor],
+    targets: &[(&'static str, Oklch<f32>)],
+    assigned: &mut [String],
+) {
+    let Some((_, primary)) = targets.iter().find(|(n, _)| *n == "primary") else {
+        return;
+    };
+    if primary.chroma < CHROMATIC_TARGET_CHROMA {
+        return;
+    }
+    let primary_share: f32 = clusters
+        .iter()
+        .zip(assigned.iter())
+        .filter(|(c, s)| s.as_str() == "primary" && c.weight >= MINOR_SLOT_MAX_SHARE)
+        .map(|(c, _)| c.weight)
+        .sum();
+    if primary_share >= PRIMARY_PRESENCE_SHARE {
+        return;
+    }
+    // The secondary's owner family: the chromatic cluster
+    // sitting on an accent slot CLOSEST in hue to the secondary
+    // itself — the slot's own family, as opposed to a second
+    // family merely sharing the slot (two families can sit on
+    // the secondary at once; the closer one owns it, the other
+    // is the rescue's candidate). Its hue is the one a rescued
+    // family must be distinct from.
+    let owner_hue = targets
+        .iter()
+        .find(|(n, _)| *n == "secondary")
+        .and_then(|(_, sec)| {
+            clusters
+                .iter()
+                .zip(assigned.iter())
+                .filter(|(c, s)| {
+                    matches!(s.as_str(), "secondary" | "tertiary")
+                        && Oklch::from_color(c.lab).chroma >= ACCENT_RESCUE_MIN_CHROMA
+                        && hue_dist(Oklch::from_color(c.lab).hue, sec.hue) <= ACCENT_HUE_FAMILY_DEG
+                })
+                .min_by(|(a, _), (b, _)| {
+                    let da = hue_dist(Oklch::from_color(a.lab).hue, sec.hue);
+                    let db = hue_dist(Oklch::from_color(b.lab).hue, sec.hue);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(c, _)| Oklch::from_color(c.lab).hue)
+        });
+    // Candidates: clearly chromatic clusters off the ground
+    // slots, hue-distinct from the owner family.
+    type Candidate = (usize, OklabHue<f32>, f32); // (index, hue, prominence)
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (i, c) in clusters.iter().enumerate() {
+        let src = Oklch::from_color(c.lab);
+        if src.chroma < ACCENT_RESCUE_MIN_CHROMA || assigned[i] == "primary" {
+            continue;
+        }
+        if matches!(assigned[i].as_str(), "surface" | "surface_variant")
+            || assigned[i].starts_with("surface_container")
+        {
+            continue;
+        }
+        if let Some(owner) = owner_hue {
+            if hue_dist(src.hue, owner) < ACCENT_FAMILY_DISTINCT_DEG {
+                continue;
+            }
+        }
+        candidates.push((i, src.hue, c.weight * src.chroma));
+    }
+    let Some(&(win, win_hue, _)) = candidates
+        .iter()
+        .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+    else {
+        return;
+    };
+    let family: Vec<usize> = candidates
+        .iter()
+        .filter(|(_, h, _)| hue_dist(*h, win_hue) <= ACCENT_HUE_FAMILY_DEG)
+        .map(|(i, _, _)| *i)
+        .collect();
+    let family_weight: f32 = family.iter().map(|&i| clusters[i].weight).sum();
+    if family_weight < 2.0 * MINOR_SLOT_MAX_SHARE && clusters[win].weight < MINOR_SLOT_MAX_SHARE {
+        return;
+    }
+    for i in family {
+        assigned[i] = "primary".to_string();
+    }
 }
 
 /// Assign one source cluster to its slot in the anchor theme, by
@@ -2318,6 +2454,160 @@ mod tests {
             on_surface_variant: [171, 180, 218],
             error: [241, 108, 117],
         }
+    }
+
+    #[test]
+    fn foreign_accent_family_is_rescued_to_primary() {
+        // Gabriel's judged case (Jan 1, 2027): the synthwave
+        // cityscape under Purple Haze. The picture's own accent
+        // family is cyan (Oklab hue ~218-225°, C 0.105-0.13);
+        // every Purple Haze accent is purple or lime, so cost
+        // assignment (lightness-dominant) parked the cyan on
+        // light neutrals and the purples on the purple slots,
+        // and the primary's share of the picture was exactly
+        // zero — all purples perfect, no green anywhere. The
+        // cluster values are the real extraction's.
+        let theme = NoctaliaTheme {
+            secondary: Some([138, 79, 176]),
+            on_secondary: Some([240, 236, 255]),
+            tertiary: Some([157, 108, 198]),
+            on_tertiary: Some([240, 236, 255]),
+            ..purple_haze()
+        };
+        let pc = |l: f32, a: f32, b: f32, weight: f32| PaletteColor {
+            lab: Oklab { l, a, b },
+            weight,
+        };
+        let clusters = vec![
+            pc(0.179, 0.017, -0.048, 0.292),
+            pc(0.238, 0.036, -0.053, 0.130),
+            pc(0.206, 0.032, -0.052, 0.100),
+            pc(0.291, 0.082, -0.052, 0.091),
+            pc(0.363, 0.121, -0.046, 0.072),
+            pc(0.290, -0.010, -0.060, 0.052),
+            pc(0.448, 0.154, -0.046, 0.048),
+            pc(0.425, -0.042, -0.066, 0.039),
+            pc(0.353, -0.023, -0.064, 0.036),
+            pc(0.695, -0.097, -0.076, 0.024), // cyan accent
+            pc(0.551, 0.194, -0.038, 0.023),
+            pc(0.577, -0.074, -0.074, 0.022), // cyan accent
+            pc(0.652, 0.187, -0.030, 0.022),
+            pc(0.499, -0.056, -0.071, 0.021),
+            pc(0.170, 0.017, -0.057, 0.015),
+            pc(0.691, 0.122, 0.020, 0.013),
+        ];
+        let assignments = assign_slots(&clusters, &theme);
+        assert_eq!(
+            assignments[9], "primary",
+            "the bright cyan cluster was not rescued to the primary"
+        );
+        assert_eq!(
+            assignments[11], "primary",
+            "the cyan family was not rescued together"
+        );
+        let primary_share: f32 = clusters
+            .iter()
+            .zip(assignments.iter())
+            .filter(|(_, s)| s.as_str() == "primary")
+            .map(|(c, _)| c.weight)
+            .sum();
+        assert!(
+            primary_share >= 0.04,
+            "primary share still negligible: {primary_share}"
+        );
+    }
+
+    #[test]
+    fn second_accent_family_is_rescued_past_a_token_primary() {
+        // Gabriel's second judged case (Jan 1, 2027): the Hong
+        // Kong skyline under Purple Haze. Two source families —
+        // magenta (which owns the purple secondary) and a lit
+        // blue (hue ~262°) sharing the accent slots with it —
+        // collapsed into the one purple register, while a token
+        // 1.7% cluster held the primary and washed out in the
+        // blend: all purple, no green. The deep blue field sits
+        // on surface_variant and must stay the field. Cluster
+        // values are the real extraction's (L, C, hue, weight).
+        let theme = NoctaliaTheme {
+            secondary: Some([138, 79, 176]),
+            on_secondary: Some([240, 236, 255]),
+            tertiary: Some([157, 108, 198]),
+            on_tertiary: Some([240, 236, 255]),
+            ..purple_haze()
+        };
+        let pc = |l: f32, c: f32, hue: f32, weight: f32| {
+            let r = hue.to_radians();
+            PaletteColor {
+                lab: Oklab {
+                    l,
+                    a: c * r.cos(),
+                    b: c * r.sin(),
+                },
+                weight,
+            }
+        };
+        let clusters = vec![
+            pc(0.27, 0.082, 261.0, 0.289), // blue field
+            pc(0.34, 0.107, 260.0, 0.154), // blue field
+            pc(0.42, 0.151, 262.0, 0.056), // lit blue towers
+            pc(0.52, 0.163, 263.0, 0.027), // lit blue towers
+            pc(0.44, 0.140, 307.0, 0.031), // magenta (owner)
+            pc(0.63, 0.185, 329.0, 0.021), // magenta (owner)
+            pc(0.63, 0.092, 240.0, 0.017), // token primary
+            pc(0.18, 0.020, 267.0, 0.119), // dark ground
+        ];
+        let assignments = assign_slots(&clusters, &theme);
+        assert_eq!(
+            assignments[2], "primary",
+            "the lit blue family was not rescued to the primary"
+        );
+        assert_eq!(assignments[3], "primary");
+        assert_ne!(
+            assignments[0], "primary",
+            "the blue field was stolen from the ground"
+        );
+        assert_eq!(
+            assignments[4], "secondary",
+            "the owner family lost its slot"
+        );
+    }
+
+    #[test]
+    fn in_family_accents_are_never_stolen_by_the_rescue() {
+        // A one-family picture: a strong magenta cluster under
+        // Purple Haze belongs to the secondary by hue family.
+        // The rescue must not fire — there is no foreign accent,
+        // and the primary legitimately stays empty.
+        let theme = NoctaliaTheme {
+            secondary: Some([138, 79, 176]),
+            on_secondary: Some([240, 236, 255]),
+            tertiary: Some([157, 108, 198]),
+            on_tertiary: Some([240, 236, 255]),
+            ..purple_haze()
+        };
+        let pc = |l: f32, a: f32, b: f32, weight: f32| PaletteColor {
+            lab: Oklab { l, a, b },
+            weight,
+        };
+        let magenta = rgb_to_oklab(&Rgb([200, 60, 180]));
+        let clusters = vec![
+            pc(0.15, 0.010, -0.020, 0.55),
+            pc(magenta.l, magenta.a, magenta.b, 0.25),
+            pc(0.85, 0.005, -0.010, 0.20),
+        ];
+        let assignments = assign_slots(&clusters, &theme);
+        assert!(
+            matches!(
+                assignments[1].as_str(),
+                "secondary" | "tertiary" | "on_surface_variant"
+            ),
+            "magenta left the purple family: {}",
+            assignments[1]
+        );
+        assert!(
+            assignments.iter().all(|s| s != "primary"),
+            "rescue fired on an in-family picture: {assignments:?}"
+        );
     }
 
     #[test]
