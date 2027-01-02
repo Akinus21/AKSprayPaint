@@ -17,7 +17,12 @@
 //!   differs from its snapshot, the snapshot *is* the outgoing
 //!   theme: it becomes the anchor, its slot map is used, and the
 //!   picture is repainted with the active theme's colors for the
-//!   same slots.
+//!   same slots. One exception: a snapshot whose slot *names*
+//!   differ from the active theme's — the theme gained or lost
+//!   roles, as when the secondary family was incorporated —
+//!   does not anchor. Role-carry cannot express roles the
+//!   snapshot never had; the run cold-starts against the active
+//!   theme instead (see `slot_names_match`).
 //! - Slot maps are cached per (wallpaper, anchor palette) under
 //!   `slotmaps/<wallpaper-hash>/<anchor-hash>.json`: the assignment
 //!   is a property of the picture and the anchor palette, so a
@@ -64,7 +69,12 @@ use crate::utils::recolor::{assign_slots_mirrored, image_mode, theme_mode, Palet
 /// — chroma below MIRRORED_FORCE_CHROMATIC_CHROMA — onto
 /// saturated slots; v3 maps derived across a mode flip hand
 /// structural tones to the primary and must not be inherited.)
-const STATE_VERSION: u32 = 4;
+/// (v5: the secondary/tertiary family joins the assignment as
+/// accent slots in its own right, and the color-bearing accent
+/// slots gain hue-family discipline — v4 maps freeze the
+/// secondary family out of the picture and pair accents by
+/// lightness across hue families; neither may be inherited.)
+const STATE_VERSION: u32 = 5;
 /// A stored cluster center must sit this close (Oklab distance) to
 /// the fresh extraction's center at the same position for a cached
 /// slot map to be trusted.
@@ -158,6 +168,22 @@ fn slots_match(slots: &[SlotColor], theme: &NoctaliaTheme) -> bool {
             .iter()
             .zip(&mine)
             .all(|(a, b)| a.name == b.name && a.rgb == b.rgb)
+}
+
+/// Whether a stored palette names the same slots as the theme —
+/// values aside, the same role vocabulary. A snapshot anchors a
+/// switch by carrying the picture's roles across it, which is
+/// only meaningful when both palettes speak the same roles: a
+/// snapshot taken before the theme gained its secondary family
+/// (a template that did not emit those keys yet, read by a
+/// binary that could not carry them) has no secondary role to
+/// carry, and anchoring on it would freeze the family out of
+/// the picture switch after switch. Such a snapshot does not
+/// anchor; the run cold-starts against the active theme, whose
+/// full vocabulary the assignment can then use.
+fn slot_names_match(slots: &[SlotColor], theme: &NoctaliaTheme) -> bool {
+    let mine = theme_slot_colors(theme);
+    slots.len() == mine.len() && slots.iter().zip(&mine).all(|(a, b)| a.name == b.name)
 }
 
 fn theme_from_slot_colors(slots: &[SlotColor]) -> Option<NoctaliaTheme> {
@@ -273,10 +299,12 @@ pub fn resolve(
     verbose: bool,
 ) -> Resolution {
     let (anchor, outgoing) = match load_last_palette(wallpaper_hash) {
-        Some(lp) if !slots_match(&lp.slots, target) => match theme_from_slot_colors(&lp.slots) {
-            Some(theme) => (theme, true),
-            None => (target.clone(), false),
-        },
+        Some(lp) if !slots_match(&lp.slots, target) && slot_names_match(&lp.slots, target) => {
+            match theme_from_slot_colors(&lp.slots) {
+                Some(theme) => (theme, true),
+                None => (target.clone(), false),
+            }
+        }
         _ => (target.clone(), false),
     };
     let anchor_hash = palette_hash(&anchor);
@@ -362,5 +390,55 @@ pub fn record_applied(wallpaper_hash: &str, theme: &NoctaliaTheme, theme_hash: &
     }
     if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
         let _ = std::fs::write(last_palette_path(wallpaper_hash), json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core_theme() -> NoctaliaTheme {
+        NoctaliaTheme {
+            primary: [168, 224, 0],
+            on_primary: [12, 14, 0],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
+            surface: [11, 7, 13],
+            on_surface: [173, 155, 187],
+            surface_variant: [36, 19, 48],
+            on_surface_variant: [152, 120, 192],
+            error: [255, 60, 78],
+        }
+    }
+
+    fn full_theme() -> NoctaliaTheme {
+        NoctaliaTheme {
+            secondary: Some([138, 79, 176]),
+            on_secondary: Some([240, 236, 255]),
+            tertiary: Some([157, 108, 198]),
+            on_tertiary: Some([245, 238, 255]),
+            ..core_theme()
+        }
+    }
+
+    #[test]
+    fn slot_names_match_only_within_the_same_vocabulary() {
+        let core = core_theme();
+        let full = full_theme();
+        // Same vocabulary, different values: a real switch.
+        let mut other = core.clone();
+        other.primary = [1, 2, 3];
+        assert!(slot_names_match(&theme_slot_colors(&other), &core));
+        assert!(!slots_match(&theme_slot_colors(&other), &core));
+        // A snapshot from before the secondary family existed
+        // does not name the active theme's roles, and the full
+        // theme's snapshot does not match a core theme either.
+        assert!(!slot_names_match(&theme_slot_colors(&core), &full));
+        assert!(!slot_names_match(&theme_slot_colors(&full), &core));
+        // Identical palettes match on both axes.
+        assert!(slot_names_match(&theme_slot_colors(&full), &full));
+        assert!(slots_match(&theme_slot_colors(&full), &full));
     }
 }

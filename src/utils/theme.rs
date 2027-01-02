@@ -98,6 +98,11 @@ pub fn read_theme() -> Result<(NoctaliaTheme, String), String> {
 ///   accent anchoring for graphics, and field-role anchors taking
 ///   the one canonical ground on a re-grade. Epoch 3: the
 ///   light-path mode branch (ground-first placement on a flip).
+///   Epoch 4: the secondary/tertiary slots are incorporated when
+///   the theme carries them (a purple family gains its slot
+///   instead of a structural relight), and within-mode identity
+///   anchors hold their color where they govern a pixel instead
+///   of being blended back toward the structural register.
 /// * The binary version (CARGO_PKG_VERSION, folded in by
 ///   theme_hash) is the structural axis: every released binary
 ///   carries a distinct version, so a released rules change
@@ -114,7 +119,7 @@ pub fn read_theme() -> Result<(NoctaliaTheme, String), String> {
 /// that does not touch the transform still re-renders once per
 /// theme+source. A render costs about a second; silently serving
 /// a stale render forever costs correctness. Fail toward fresh.
-const RENDER_RULES_EPOCH: u32 = 3;
+const RENDER_RULES_EPOCH: u32 = 4;
 
 pub fn theme_hash(content: &str) -> String {
     theme_hash_with(content, RENDER_RULES_EPOCH, env!("CARGO_PKG_VERSION"))

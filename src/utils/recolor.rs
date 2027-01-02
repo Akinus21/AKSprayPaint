@@ -161,6 +161,35 @@
 //!    photograph's accents are not exempted — its clusters are
 //!    not regions, so nothing in it anchors outright within a
 //!    mode, the same protection as step 6's.
+//!    Anchoring reaches every accent family the theme carries:
+//!    a scheme is a three-color structure — a background, an
+//!    accent, and a secondary accent — and the secondary (and
+//!    tertiary) slots are assignment targets and anchoring
+//!    slots on the same terms as the primary whenever the
+//!    theme source provides them. When it does not, the
+//!    picture's second accent family has nowhere to land but
+//!    the structural slots, and its depth is crushed to
+//!    theirs: the emblem's violet filigree, a designed color
+//!    of the source art, relit through surface_variant at
+//!    C 0.058 while its lime sibling anchored at C 0.212 —
+//!    one accent amplified, the other extinguished, and the
+//!    theme's own purple (#8A4FB0 in Purple Haze) nowhere in
+//!    the render at all. And an anchored accent must survive
+//!    the transfer, not just the anchor table: the
+//!    responsibility blend averages an identity anchor's
+//!    candidate against the structural candidates around it,
+//!    whose chroma vectors are small and can point against
+//!    the accent's, so the accent's gradient shell rendered
+//!    at a third of the anchor's chroma. The transfer
+//!    therefore defends an identity anchor's chroma with a
+//!    floor following the square root of its responsibility
+//!    (see IDENTITY_DEFEND_SHARE) — the accent pops in its
+//!    own place, in proportion to its governance there, and
+//!    the blend's smoothness survives everywhere else. The
+//!    defense is scoped to dark targets: the light branch
+//!    (step 8) is accepted as it stands, and light targets
+//!    take the same treatment as their own follow-on rather
+//!    than as a side effect of this fix.
 //! 8. **The transform branches on the target's mode.** Steps 6–7
 //!    are the dark path, and they stand as they are: a flip into
 //!    a dark theme takes slot colors outright, and dark renders
@@ -291,6 +320,27 @@ const COST_W_LIGHTNESS: f32 = 1.0;
 const COST_W_CHROMA: f32 = 0.5;
 const COST_W_HUE: f32 = 0.3;
 
+/// The hue-family window for the color-bearing accent slots
+/// (primary, secondary, tertiary), in degrees. The pairing cost
+/// is lightness-led with hue as a tiebreak, which is right for
+/// structural slots — but an accent slot is a hue identity: when
+/// a theme carries more than one accent, a chromatic cluster
+/// whose hue belongs to one accent's family must not be handed
+/// to another accent merely because its lightness sits closer
+/// (measured: the emblem's mid-green cluster under Gruvbox,
+/// whose pink secondary is lightness-near and 132° of hue away,
+/// took the secondary and rendered pink). So when any major
+/// accent slot is within this window of a chromatic cluster's
+/// hue, the out-of-family accent slots are gated out of the
+/// strict competition — they remain reachable through the
+/// relaxed fallback, so a picture whose colors belong to no
+/// accent family still lands its signature on an accent by
+/// cost, exactly as before. With a single-accent theme the
+/// gate can never fire (the one accent is either in-family or
+/// nothing is), so seven-slot schemes pair exactly as they
+/// always have.
+const ACCENT_HUE_FAMILY_DEG: f32 = 60.0;
+
 /// Prominence correspondence, the load-bearing constraint on slot
 /// assignment: a *minor* slot (the error family — a rare signal
 /// accent in a scheme) may only receive a genuinely minor picture
@@ -385,6 +435,36 @@ const TEXTURE_KEEP_MIN: f32 = 0.12;
 /// Responsibility field shape: weight = 1 / (dist² + FIELD_RADIUS²)^SHARPNESS.
 const FIELD_RADIUS: f32 = 0.04;
 const FIELD_SHARPNESS: f32 = 2.0;
+
+/// The responsibility share at which an identity anchor (see
+/// `Anchor::identity`) starts defending its chroma in the blend.
+/// The defense is a floor, not a takeover: the blended chroma
+/// may not fall below the square root of the anchor's share,
+/// times its candidate's chroma. Vector averaging is why a
+/// floor is needed at all — the lavender line family's chroma
+/// vector points ~180° from the lime's, so a pixel in the
+/// accent's gradient shell averages to a chroma far below its
+/// accent share (measured on the emblem's inlay shell:
+/// candidate C 0.212, blended C 0.067). The square root is the
+/// perceptual shape of the rule: chroma reads compressively,
+/// and in a real shell the accent's responsibility is diffuse
+/// (a fifth to a half, spread over the neighbouring structural
+/// anchors), so a linear floor sits below the blend's own
+/// result and defends nothing — the emblem's shell rendered
+/// C 0.106 against the anchor's 0.212 under a linear floor,
+/// barely above the undefended 0.097 at viewing size. At a
+/// fifth governance the root floor is ~45% of the candidate's
+/// chroma; at outright governance it is all of it. Hue and
+/// lightness stay the blend's own — only the magnitude is
+/// restored, and only ever upward, so the blend's smoothness
+/// survives. Below the gate the anchor is a whisper among the
+/// structural anchors and the blend stands: that is the
+/// accent's gradient dying out into the ground, as it should.
+/// (A takeover rule — the candidate used outright above a
+/// threshold — was considered and rejected: the shell is a
+/// gradient, and a step from full accent to blend mid-gradient
+/// would draw a contour line across the accent's own shading.)
+const IDENTITY_DEFEND_SHARE: f32 = 0.15;
 
 const EPSILON: f32 = 1e-6;
 
@@ -1236,6 +1316,12 @@ pub fn assign_slots_mirrored(
 ///   all (a scheme whose only eligible slot is a minor one) —
 ///   prominence orders the scheme's roles, it does not strand a
 ///   color.
+/// - Hue family: when the theme carries several accent slots and
+///   one of them sits in a chromatic cluster's hue family, the
+///   out-of-family accent slots are ineligible in the strict
+///   competition (see ACCENT_HUE_FAMILY_DEG). Like prominence,
+///   it relaxes through the same fallback rather than stranding
+///   the cluster.
 fn assign_slot(
     cluster: &PaletteColor,
     targets: &[(&'static str, Oklch<f32>)],
@@ -1278,6 +1364,16 @@ fn assign_slot(
             .iter()
             .any(|(_, t)| t.chroma >= CHROMATIC_TARGET_CHROMA);
 
+    // Hue-family discipline for the accent slots (see
+    // ACCENT_HUE_FAMILY_DEG): does any color-bearing accent sit
+    // in this cluster's hue family? Computed once; the gate
+    // itself is applied per-target alongside the minor gate.
+    let major_accent_in_family = src_c >= NEUTRAL_SOURCE_CHROMA
+        && targets.iter().any(|(name, t)| {
+            matches!(*name, "primary" | "secondary" | "tertiary")
+                && hue_dist(src.hue, t.hue) <= ACCENT_HUE_FAMILY_DEG
+        });
+
     let mut best: Option<(usize, f32)> = None;
     let mut best_relaxed: Option<(usize, f32)> = None;
     for (i, (name, tgt)) in targets.iter().enumerate() {
@@ -1297,6 +1393,12 @@ fn assign_slot(
         }
         if slot_tier(name) == SlotTier::Minor
             && (cluster.weight >= MINOR_SLOT_MAX_SHARE || src_c >= NEUTRAL_SOURCE_CHROMA)
+        {
+            continue;
+        }
+        if major_accent_in_family
+            && matches!(*name, "primary" | "secondary" | "tertiary")
+            && hue_dist(src.hue, tgt.hue) > ACCENT_HUE_FAMILY_DEG
         {
             continue;
         }
@@ -1345,6 +1447,29 @@ struct Anchor {
     /// to how far the anchor's lightness moved (see
     /// TEXTURE_SUPPRESS_PER_MOVE).
     keep: f32,
+    /// An identity anchor: an accent-role anchor that took its
+    /// slot's theme color outright under the within-mode
+    /// anchoring rule (step 7). Its color is the palette's, not
+    /// a position in the picture's tonal structure — but the
+    /// responsibility blend averages its candidate against the
+    /// structural anchors' candidates, whose chroma vectors are
+    /// small and, for the lavender line family, nearly
+    /// hue-opposite the lime, so the average cancels the very
+    /// chroma the anchoring exists to deliver (measured on the
+    /// emblem under Purple Haze at native resolution: the
+    /// inlay's anchor is exactly #A8E000, but its pixel
+    /// population rendered at C 0.137 against the anchor's
+    /// 0.212, and the gradient shell at C 0.067). The transfer
+    /// therefore defends an identity anchor's chroma with a
+    /// floor proportional to its responsibility (see
+    /// IDENTITY_DEFEND_SHARE). The flag is set only for
+    /// same-mode anchoring into a dark theme — on a flip every
+    /// designated anchor is outright, the grade itself is
+    /// moving, and the blend is what keeps the re-grade's
+    /// gradients gradients; and light targets are out of this
+    /// fix's scope by decision (their own follow-on), so no
+    /// light render changes here.
+    identity: bool,
 }
 
 impl Anchor {
@@ -1363,6 +1488,7 @@ impl Anchor {
             tgt,
             rot,
             keep,
+            identity: false,
         }
     }
 
@@ -1493,7 +1619,22 @@ fn build_anchors(
                 Oklch::from_color(target).hue.into_positive_degrees(),
             );
         }
-        anchors.push(Anchor::new(cluster.lab, target));
+        let mut anchor = Anchor::new(cluster.lab, target);
+        // Identity is a same-mode, dark-target property (see
+        // the field's docs): the within-mode accent anchoring
+        // of step 7 is the only unflipped producer of outright
+        // anchors, and it is the case whose contract — the
+        // pixel IS the palette color, shaded — the blend was
+        // unmaking. The dark gate is deliberate scope, not a
+        // property of the mechanism: the light branch is
+        // accepted as it stands, and light targets get this
+        // same treatment as their own follow-on, not as a
+        // side effect of the dark fix.
+        anchor.identity = !flipped
+            && directive == AnchorDirective::Outright
+            && slot_role(slot) == SlotRole::Accent
+            && theme_mode(target_theme) == ThemeMode::Dark;
+        anchors.push(anchor);
     }
 
     // Pin the extremes — within a mode only. The pins are
@@ -1548,31 +1689,89 @@ fn build_anchors(
 /// anchor's near-zero displacement, the dilution that made the old
 /// delta field read as a tint. The blend is smooth in the input
 /// color, so gradients map to gradients.
+///
+/// One exception, for identity anchors (step 7's within-mode
+/// accent anchoring): the blend may not cancel an identity
+/// anchor's chroma below the share of it that the anchor's
+/// responsibility represents (see IDENTITY_DEFEND_SHARE). An
+/// identity color averaged against the structural candidates
+/// around it is not a shaded version of the palette color — it
+/// is a different, weaker color, and the picture's one
+/// saturated region rendered as a tint of itself is the failure
+/// the anchoring was built to end.
 fn transfer_pixel(orig: Oklab<f32>, anchors: &[Anchor]) -> Rgb<u8> {
+    // Anchors number at most PALETTE_COLORS clusters plus the
+    // two extreme pins; the arrays are sized past that, and any
+    // excess (impossible from extraction) is simply not blended.
+    const MAX_ANCHORS: usize = 32;
+    let mut weights = [0.0f32; MAX_ANCHORS];
+    let mut candidates = [Oklab {
+        l: 0.0,
+        a: 0.0,
+        b: 0.0,
+    }; MAX_ANCHORS];
+    let n = anchors.len().min(MAX_ANCHORS);
     let mut total_w = 0.0f32;
-    let mut l = 0.0f32;
-    let mut a = 0.0f32;
-    let mut b = 0.0f32;
+    let mut identity: Option<(usize, f32)> = None;
 
-    for anchor in anchors {
+    for (i, anchor) in anchors.iter().take(n).enumerate() {
         let d2 = oklab_dist2(&orig, &anchor.src);
         let w = 1.0 / (d2 + FIELD_RADIUS * FIELD_RADIUS).powf(FIELD_SHARPNESS);
-        let cand = anchor.candidate(&orig);
+        weights[i] = w;
+        candidates[i] = anchor.candidate(&orig);
         total_w += w;
-        l += w * cand.l;
-        a += w * cand.a;
-        b += w * cand.b;
+        if anchor.identity && identity.is_none_or(|(_, bw)| w > bw) {
+            identity = Some((i, w));
+        }
     }
 
     if total_w <= EPSILON {
         return oklch_to_rgb(&gamut_clamp(Oklch::from_color(orig)));
     }
 
-    let out = Oklab {
+    let (mut l, mut a, mut b) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..n {
+        let w = weights[i];
+        l += w * candidates[i].l;
+        a += w * candidates[i].a;
+        b += w * candidates[i].b;
+    }
+
+    let mut out = Oklab {
         l: l / total_w,
         a: a / total_w,
         b: b / total_w,
     };
+
+    // The identity defense: if the strongest identity anchor
+    // holds a real share of this pixel (at or above the gate)
+    // but the averaged chroma fell below that anchor's floor —
+    // the square root of its share of its own candidate's
+    // chroma; the opposition cancelled it — scale the blended
+    // chroma vector back up to the floor. Hue and lightness
+    // stay the blend's; only the magnitude is restored, and
+    // only ever upward.
+    if let Some((i, w)) = identity {
+        let share = w / total_w;
+        if share >= IDENTITY_DEFEND_SHARE {
+            let cand = candidates[i];
+            let cand_c = (cand.a * cand.a + cand.b * cand.b).sqrt();
+            let floor = share.sqrt() * cand_c;
+            let blend_c = (out.a * out.a + out.b * out.b).sqrt();
+            if blend_c > EPSILON && blend_c < floor {
+                let k = floor / blend_c;
+                out.a *= k;
+                out.b *= k;
+            } else if blend_c <= EPSILON && cand_c > EPSILON {
+                // The average cancelled to the neutral axis:
+                // the hue is the candidates' to give, and the
+                // identity anchor is the one that leads.
+                out.a = cand.a / cand_c * floor;
+                out.b = cand.b / cand_c * floor;
+            }
+        }
+    }
+
     oklch_to_rgb(&gamut_clamp(Oklch::from_color(out)))
 }
 
@@ -1674,6 +1873,10 @@ mod tests {
         NoctaliaTheme {
             primary: [168, 224, 0],
             on_primary: [12, 14, 0],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [11, 7, 13],
             on_surface: [173, 155, 187],
             surface_variant: [36, 19, 48],
@@ -1687,6 +1890,10 @@ mod tests {
         NoctaliaTheme {
             primary: [235, 188, 186],
             on_primary: [25, 23, 36],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [25, 23, 36],
             on_surface: [224, 222, 244],
             surface_variant: [38, 35, 58],
@@ -1702,6 +1909,10 @@ mod tests {
         NoctaliaTheme {
             primary: [247, 233, 168],
             on_primary: [48, 44, 30],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [0, 0, 0],
             on_surface: [236, 233, 244],
             surface_variant: [14, 15, 43],
@@ -1963,6 +2174,10 @@ mod tests {
         NoctaliaTheme {
             primary: [184, 187, 38],
             on_primary: [40, 40, 40],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [0, 0, 0],
             on_surface: [251, 241, 199],
             surface_variant: [25, 22, 21],
@@ -2093,6 +2308,10 @@ mod tests {
         NoctaliaTheme {
             primary: [55, 244, 153],
             on_primary: [23, 25, 40],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [0, 0, 0],
             on_surface: [235, 250, 250],
             surface_variant: [10, 16, 34],
@@ -2209,6 +2428,10 @@ mod tests {
         let theme = NoctaliaTheme {
             primary: [55, 244, 153],
             on_primary: [200, 30, 90],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [20, 60, 200],
             on_surface: [240, 200, 40],
             surface_variant: [120, 40, 200],
@@ -2235,6 +2458,10 @@ mod tests {
         let theme = NoctaliaTheme {
             primary: [128, 128, 128],
             on_primary: [40, 40, 40],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [0, 0, 0],
             on_surface: [235, 235, 235],
             surface_variant: [25, 25, 25],
@@ -2353,6 +2580,10 @@ mod tests {
         NoctaliaTheme {
             primary: [152, 151, 26],
             on_primary: [251, 241, 199],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [251, 241, 199],
             on_surface: [60, 56, 54],
             surface_variant: [235, 219, 178],
@@ -2367,6 +2598,10 @@ mod tests {
         NoctaliaTheme {
             primary: [80, 88, 177],
             on_primary: [240, 239, 247],
+            secondary: None,
+            on_secondary: None,
+            tertiary: None,
+            on_tertiary: None,
             surface: [220, 221, 234],
             on_surface: [41, 43, 69],
             surface_variant: [207, 210, 228],
@@ -2777,6 +3012,180 @@ mod tests {
             "switched accent did not anchor to the target primary: L {:.3} (primary {:.3})",
             got.l,
             prim.l
+        );
+    }
+
+    /// Purple Haze as its colors.json reads once the template
+    /// carries the secondary keys: the scheme's own secondary
+    /// (#8A4FB0) and tertiary (#9D6CC6) families present.
+    fn purple_haze_with_secondary() -> NoctaliaTheme {
+        let mut theme = purple_haze();
+        theme.secondary = Some([138, 79, 176]);
+        theme.on_secondary = Some([240, 236, 255]);
+        theme.tertiary = Some([157, 108, 198]);
+        theme.on_tertiary = Some([245, 238, 255]);
+        theme
+    }
+
+    #[test]
+    fn secondary_family_takes_a_secondary_slot_and_anchors() {
+        // The emblem's other accent family: a violet cluster
+        // (L 0.388 C 0.104 H 301 — the filigree's bright strands)
+        // beside the lime, the field and the silver. Under the
+        // seven core slots it had nowhere to land but
+        // surface_variant, and rendered at that slot's chroma
+        // (C 0.058) — the theme's purple nowhere in the render,
+        // while the lime anchored at full chroma: one accent
+        // amplified, the other extinguished. With the scheme's
+        // secondary carried, the cluster takes a secondary-family
+        // slot and anchors to it outright, on the primary's terms.
+        let clusters = vec![
+            cluster(0.126, 0.021, 316.0, 0.60),
+            cluster(0.388, 0.104, 301.0, 0.10),
+            cluster(0.669, 0.136, 124.0, 0.10),
+            cluster(0.734, 0.001, 300.0, 0.20),
+        ];
+        let theme = purple_haze_with_secondary();
+        let assignments = assign_slots(&clusters, &theme);
+        assert!(
+            assignments[1] == "secondary" || assignments[1] == "tertiary",
+            "violet cluster did not take a secondary-family slot: {}",
+            assignments[1]
+        );
+        assert_eq!(assignments[2], "primary");
+
+        let img = graphic_of(&clusters);
+        let out = recolor_with_assignments_graded(
+            &img,
+            &clusters,
+            &assignments,
+            &theme,
+            Regrade::Auto,
+            false,
+        );
+        let slot_rgb = theme.slot_rgb(&assignments[1]).unwrap();
+        let want = rgb_to_oklch(&Rgb(slot_rgb));
+        let got = rgb_to_oklch(&center_pixel(&out, 1, 8));
+        assert!(
+            hue_dist(got.hue, want.hue) <= 8.0,
+            "secondary hue off the palette color: {:.0}° (slot {:.0}°)",
+            got.hue.into_positive_degrees(),
+            want.hue.into_positive_degrees()
+        );
+        assert!(
+            (got.l - want.l).abs() <= 0.03,
+            "secondary did not anchor to the palette lightness: {:.3} (slot {:.3})",
+            got.l,
+            want.l
+        );
+        assert!(
+            (got.chroma - want.chroma).abs() <= 0.03,
+            "secondary did not hold the palette chroma: {:.3} (slot {:.3})",
+            got.chroma,
+            want.chroma
+        );
+
+        // Without the secondary carried, the same cluster falls
+        // back to the structural slot it always took — the
+        // seven-slot behavior is unchanged for themes whose
+        // source omits the family.
+        let legacy = assign_slots(&clusters, &purple_haze());
+        assert_eq!(legacy[1], "surface_variant");
+    }
+
+    #[test]
+    fn accent_slots_respect_hue_families() {
+        // Gruvbox's shape: a yellow-green primary sitting high
+        // (L 0.765) and a pink secondary sitting mid (L 0.597).
+        // The emblem's mid-green cluster (L 0.392, H 124°) is
+        // lightness-closer to the secondary but belongs to the
+        // primary's hue family; the vivid violet (H 301°) belongs
+        // to the secondary's. Lightness-led cost alone handed
+        // the green to the pink slot and rendered it pink.
+        let theme = NoctaliaTheme {
+            primary: [184, 187, 38],
+            on_primary: [40, 40, 40],
+            secondary: Some([177, 98, 134]),
+            on_secondary: Some([40, 40, 40]),
+            tertiary: None,
+            on_tertiary: None,
+            surface: [40, 40, 40],
+            on_surface: [251, 241, 199],
+            surface_variant: [60, 56, 54],
+            on_surface_variant: [235, 219, 178],
+            error: [251, 73, 52],
+        };
+        let green = cluster(0.392, 0.064, 124.0, 0.037);
+        let violet = cluster(0.388, 0.104, 301.0, 0.017);
+        let slots = assign_slots(&[green, violet], &theme);
+        assert_eq!(slots[0], "primary", "green took {}", slots[0]);
+        assert_eq!(slots[1], "secondary", "violet took {}", slots[1]);
+    }
+
+    #[test]
+    fn identity_anchor_defends_its_chroma_in_the_gradient_shell() {
+        // A lime pixel in the accent's gradient shell — between
+        // the inlay's center and the silver's, where the inlay
+        // anchor leads (share ~0.56) but the silver family's
+        // candidate, whose chroma vector points against the
+        // lime's, cancels the average down to ~C 0.10 against
+        // the candidate's 0.216. The defense floors the blended
+        // chroma at the anchor's share of its candidate: the
+        // pixel keeps the palette's saturation register in
+        // proportion to the accent's governance of it. Under
+        // Off there is no identity anchor and no defense.
+        let clusters = vec![
+            cluster(0.126, 0.021, 316.0, 0.55),
+            cluster(0.669, 0.136, 124.0, 0.15),
+            cluster(0.734, 0.001, 300.0, 0.30),
+        ];
+        let assignments: Vec<String> = ["surface", "primary", "on_surface"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let shell = oklch_to_rgb(&gamut_clamp(Oklch {
+            l: 0.70,
+            chroma: 0.07,
+            hue: OklabHue::from_degrees(124.0),
+        }));
+        let mut colors: Vec<[u8; 3]> = clusters
+            .iter()
+            .map(|c| oklch_to_rgb(&gamut_clamp(Oklch::from_color(c.lab))).0)
+            .collect();
+        colors.push(shell.0);
+        let img = block_image(&colors, 8);
+        let theme = purple_haze();
+        let prim = rgb_to_oklch(&Rgb(theme.primary));
+
+        let auto = recolor_with_assignments_graded(
+            &img,
+            &clusters,
+            &assignments,
+            &theme,
+            Regrade::Auto,
+            false,
+        );
+        let got = rgb_to_oklch(&center_pixel(&auto, 3, 8));
+        assert!(
+            got.chroma >= 0.13,
+            "shell pixel's chroma was cancelled: {:.3} (accent candidate ~{:.3})",
+            got.chroma,
+            prim.chroma
+        );
+        assert!(
+            hue_dist(got.hue, prim.hue) <= 10.0,
+            "shell pixel's hue left the accent family: {:.0}° (accent {:.0}°)",
+            got.hue.into_positive_degrees(),
+            prim.hue.into_positive_degrees()
+        );
+
+        let legacy = recolor_with_assignments(&img, &clusters, &assignments, &theme, false);
+        let old = rgb_to_oklch(&center_pixel(&legacy, 3, 8));
+        assert!(
+            got.chroma > old.chroma + 0.01,
+            "defense changed nothing: auto {:.3}, legacy {:.3}",
+            got.chroma,
+            old.chroma
         );
     }
 
