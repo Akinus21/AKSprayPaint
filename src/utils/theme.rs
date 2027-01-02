@@ -83,21 +83,50 @@ pub fn read_theme() -> Result<(NoctaliaTheme, String), String> {
     Ok((theme, content))
 }
 
-/// Render-rules epoch, folded into the theme hash. The hash keys
+/// Render-rules identity, folded into the theme hash. The hash keys
 /// the render cache, so it must change when the transfer rules
 /// change what a given theme content renders — otherwise the cache
 /// would serve a previous ruleset's render as current (a legacy
 /// no-regrade render under a light theme is exactly the dark
-/// wallpaper the re-grade exists to fix). Epoch 1: mode-aware
-/// re-grading. Epoch 2: accent anchoring for graphics, and
-/// field-role anchors taking the one canonical ground on a
-/// re-grade.
-const RENDER_RULES_EPOCH: u32 = 2;
+/// wallpaper the re-grade exists to fix).
+///
+/// The identity has two axes, because each covers the other's
+/// blind spot:
+///
+/// * The epoch below is the developer-declared axis: bump it when
+///   the rules change. Epoch 1: mode-aware re-grading. Epoch 2:
+///   accent anchoring for graphics, and field-role anchors taking
+///   the one canonical ground on a re-grade. Epoch 3: the
+///   light-path mode branch (ground-first placement on a flip).
+/// * The binary version (CARGO_PKG_VERSION, folded in by
+///   theme_hash) is the structural axis: every released binary
+///   carries a distinct version, so a released rules change
+///   necessarily changes the hash even when the epoch bump is
+///   forgotten. That forgetfulness is not hypothetical — 0.0.151
+///   shipped the epoch-3 rules under epoch 2, and devices kept
+///   serving the rejected 0.0.150 light renders after upgrading
+///   until their caches were cleared by hand. The epoch still
+///   matters for same-version binaries (dev builds, rebuilds)
+///   whose rules differ; the version matters for releases, where
+///   the epoch proved fallible.
+///
+/// The cost of the version axis is over-invalidation: a release
+/// that does not touch the transform still re-renders once per
+/// theme+source. A render costs about a second; silently serving
+/// a stale render forever costs correctness. Fail toward fresh.
+const RENDER_RULES_EPOCH: u32 = 3;
 
 pub fn theme_hash(content: &str) -> String {
+    theme_hash_with(content, RENDER_RULES_EPOCH, env!("CARGO_PKG_VERSION"))
+}
+
+/// The theme hash with an explicit rules identity, so tests can
+/// pin that a change on either axis re-keys the cache.
+fn theme_hash_with(content: &str, rules_epoch: u32, binary_version: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
-    hasher.update(format!(":aksp-rules-{}", RENDER_RULES_EPOCH).as_bytes());
+    hasher.update(format!(":aksp-rules-{}", rules_epoch).as_bytes());
+    hasher.update(format!(":aksp-bin-{}", binary_version).as_bytes());
     hex::encode(&hasher.finalize()[..4])
 }
 
@@ -119,5 +148,49 @@ pub fn noctalia_state_dir() -> Option<PathBuf> {
         Some(dir)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THEME: &str = "{\"mPrimary\":\"#a8e000\"}";
+
+    #[test]
+    fn theme_hash_is_stable_for_identical_inputs() {
+        assert_eq!(theme_hash(THEME), theme_hash(THEME));
+        assert_ne!(theme_hash(THEME), theme_hash("{\"mPrimary\":\"#000000\"}"));
+    }
+
+    #[test]
+    fn rules_epoch_change_rekeys_the_cache() {
+        // A rules change declared via the epoch must change the
+        // hash for identical theme content — otherwise renders
+        // from the old ruleset are served as current.
+        assert_ne!(
+            theme_hash_with(THEME, 2, "0.0.151"),
+            theme_hash_with(THEME, 3, "0.0.151")
+        );
+    }
+
+    #[test]
+    fn binary_version_change_rekeys_the_cache() {
+        // The 0.0.151 defect: the rules changed but the epoch was
+        // not bumped, so the hash — and every cached render —
+        // survived the upgrade. A new release binary must re-key
+        // even with the epoch held constant.
+        assert_ne!(
+            theme_hash_with(THEME, 2, "0.0.150"),
+            theme_hash_with(THEME, 2, "0.0.151")
+        );
+    }
+
+    #[test]
+    fn theme_hash_carries_the_current_epoch_and_version() {
+        assert_eq!(
+            theme_hash(THEME),
+            theme_hash_with(THEME, RENDER_RULES_EPOCH, env!("CARGO_PKG_VERSION"))
+        );
     }
 }

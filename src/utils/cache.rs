@@ -105,6 +105,23 @@ mod tests {
     }
 
     #[test]
+    fn entry_written_under_old_rules_is_not_served_after_a_rules_change() {
+        // Regression test for the 0.0.151 stale-render defect: a
+        // render cached under the previous rules identity must be
+        // invisible once the rules identity moves on — the lookup
+        // for the new identity must miss and force a fresh render,
+        // with no manual cache clearing involved.
+        let path = temp_source("rules", b"a wallpaper");
+        let old_rules = "oldrules";
+        let new_rules = "newrules";
+        let saved = save_to_cache(b"stale render bytes", old_rules, &path).unwrap();
+        assert!(saved.exists());
+        assert_eq!(find_cached(old_rules, &path), Some(saved));
+        assert_eq!(find_cached(new_rules, &path), None);
+        let _ = std::fs::remove_dir_all(cache_dir_for_hash(old_rules));
+    }
+
+    #[test]
     fn missing_source_falls_back_to_the_plain_name() {
         let path = Path::new("/nonexistent/definitely-not-here.png");
         let cached = cached_path("themehash", path);
