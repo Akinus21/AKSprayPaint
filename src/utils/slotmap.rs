@@ -78,7 +78,7 @@ use crate::utils::recolor::{assign_slots_mirrored, image_mode, theme_mode, Palet
 /// accent family is rescued to the primary when no major cluster
 /// took it; v5 maps encode assignments where the primary's
 /// share of a foreign-accent picture is zero.)
-const STATE_VERSION: u32 = 6;
+const STATE_VERSION: u32 = 7;
 /// A stored cluster center must sit this close (Oklab distance) to
 /// the fresh extraction's center at the same position for a cached
 /// slot map to be trusted.

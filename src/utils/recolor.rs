@@ -348,6 +348,13 @@ const ACCENT_HUE_FAMILY_DEG: f32 = 60.0;
 /// 0.105–0.13 in Oklch).
 const ACCENT_RESCUE_MIN_CHROMA: f32 = 0.08;
 
+/// Chroma at or above which a cluster on an accent slot counts
+/// as a rescued family's shaded tail (see rescue_primary):
+/// below the candidacy bar — a tail cluster could not carry
+/// the accent alone — but above the neutral boundary, so what
+/// is claimed is still a color, not a tinted gray.
+const ACCENT_RESCUE_TAIL_CHROMA: f32 = 0.05;
+
 /// The primary counts as present in a picture only when major
 /// clusters carrying it reach this share. Below it, the primary
 /// is a token — a small cluster that took the slot on cost and
@@ -1416,7 +1423,7 @@ fn rescue_primary(
     else {
         return;
     };
-    let family: Vec<usize> = candidates
+    let mut family: Vec<usize> = candidates
         .iter()
         .filter(|(_, h, _)| hue_dist(*h, win_hue) <= ACCENT_HUE_FAMILY_DEG)
         .map(|(i, _, _)| *i)
@@ -1424,6 +1431,41 @@ fn rescue_primary(
     let family_weight: f32 = family.iter().map(|&i| clusters[i].weight).sum();
     if family_weight < 2.0 * MINOR_SLOT_MAX_SHARE && clusters[win].weight < MINOR_SLOT_MAX_SHARE {
         return;
+    }
+    // The family's shaded tail: clusters on the OTHER accent
+    // slots inside the winner's hue window whose chroma falls
+    // below the candidacy bar. They are not the accent — too
+    // pale to carry it alone — but they are the family's own
+    // shading: the synthwave cityscape's mid-tone cyan windows
+    // (hue 238°, C 0.078, on the secondary) are the same family
+    // as its rescued bright cores, and leaving them on the
+    // secondary rendered the dim half of the family purple
+    // while the bright half went lime (measured live
+    // 2027-01-01: dim cyan pixels 87.5% purple, bright 95.7%
+    // lime). The tail claim reaches only the accent slots: a
+    // family's tail that fell to a ground slot stays the
+    // ground's — that is the field's shading, and claiming it
+    // would take the sky with it (the Hong Kong field, the
+    // fjord).
+    for (i, c) in clusters.iter().enumerate() {
+        if family.contains(&i) || assigned[i] == "primary" {
+            continue;
+        }
+        if !matches!(assigned[i].as_str(), "secondary" | "tertiary") {
+            continue;
+        }
+        let src = Oklch::from_color(c.lab);
+        if src.chroma < ACCENT_RESCUE_TAIL_CHROMA
+            || hue_dist(src.hue, win_hue) > ACCENT_HUE_FAMILY_DEG
+        {
+            continue;
+        }
+        if let Some(owner) = owner_hue {
+            if hue_dist(src.hue, owner) < ACCENT_FAMILY_DISTINCT_DEG {
+                continue;
+            }
+        }
+        family.push(i);
     }
     for i in family {
         assigned[i] = "primary".to_string();
@@ -1606,6 +1648,29 @@ struct Anchor {
     /// fix's scope by decision (their own follow-on), so no
     /// light render changes here.
     identity: bool,
+    /// A foreign anchor: the source cluster's hue sits outside
+    /// its target's hue family (rotation past
+    /// ACCENT_HUE_FAMILY_DEG). Computed in Anchor::new.
+    foreign: bool,
+    /// Paint this anchor's pixels by ROTATION instead of
+    /// adoption (see candidate): the pixel's own color, its hue
+    /// rotated by the anchor's rotation and its chroma scaled
+    /// by the anchors' chroma ratio, at the pixel's own
+    /// lightness. Adoption — every pixel takes the target's hue
+    /// and chroma, a fifth of its variation surviving as
+    /// residue — is the right paint for flat design, whose
+    /// regions ARE palette colors; it is the wrong paint for a
+    /// family with internal structure, where it flattens glow
+    /// gradients into a slab at full chroma and washes modeled
+    /// shading milky (the Hong Kong towers and the cityscape's
+    /// horizon band under the adoption paint, judged live
+    /// 2027-01-01; the rotation paint judged "MUCH better" on
+    /// the same image). A foreign family is by definition one
+    /// the palette does not contain, so its pixels keep their
+    /// own relationships and only change register. Set only for
+    /// same-mode anchoring into a dark theme, the identity
+    /// envelope; in-family anchors adopt, as they always have.
+    rotate_family: bool,
 }
 
 impl Anchor {
@@ -1619,12 +1684,17 @@ impl Anchor {
             None
         };
         let keep = (1.0 - TEXTURE_SUPPRESS_PER_MOVE * (tgt.l - src.l).abs()).max(TEXTURE_KEEP_MIN);
+        let foreign = s.chroma >= NEUTRAL_SOURCE_CHROMA
+            && t.chroma >= NEUTRAL_SOURCE_CHROMA
+            && hue_dist(s.hue, t.hue) > ACCENT_HUE_FAMILY_DEG;
         Anchor {
             src,
             tgt,
             rot,
             keep,
             identity: false,
+            foreign,
+            rotate_family: false,
         }
     }
 
@@ -1639,6 +1709,27 @@ impl Anchor {
     /// around the anchor survives, as texture. A pixel sitting on
     /// the source maps to the target exactly.
     fn candidate(&self, p: &Oklab<f32>) -> Oklab<f32> {
+        // The rotation paint for a foreign family (see the
+        // field's docs): the pixel's own chroma vector, rotated
+        // by the anchor's rotation and scaled by the anchors'
+        // chroma ratio, at the pixel's own lightness. The
+        // family's internal structure — which of its pixels are
+        // vivid, which are glow, how its shading falls — is
+        // carried across whole; only the register changes.
+        if self.rotate_family {
+            if let Some((c, s)) = self.rot {
+                let src_c = Oklch::from_color(self.src).chroma;
+                let tgt_c = Oklch::from_color(self.tgt).chroma;
+                if src_c > EPSILON {
+                    let k = tgt_c / src_c;
+                    return Oklab {
+                        l: p.l,
+                        a: (c * p.a - s * p.b) * k,
+                        b: (s * p.a + c * p.b) * k,
+                    };
+                }
+            }
+        }
         let da = p.a - self.src.a;
         let db = p.b - self.src.b;
         let (oa, ob) = match self.rot {
@@ -1770,6 +1861,13 @@ fn build_anchors(
             && directive == AnchorDirective::Outright
             && slot_role(slot) == SlotRole::Accent
             && theme_mode(target_theme) == ThemeMode::Dark;
+        // The rotation paint lives in the same envelope as the
+        // identity defense (same mode, dark target) but is not
+        // tied to the outright directive: a foreign family can
+        // sit on a relit anchor (a photograph's accents relight),
+        // and its structure needs the rotation either way.
+        anchor.rotate_family =
+            !flipped && anchor.foreign && theme_mode(target_theme) == ThemeMode::Dark;
         anchors.push(anchor);
     }
 
@@ -2570,6 +2668,92 @@ mod tests {
             assignments[4], "secondary",
             "the owner family lost its slot"
         );
+    }
+
+    #[test]
+    fn rescue_claims_the_familys_shaded_tail_on_accent_slots() {
+        // The cityscape's mid-tone cyan (real extraction: hue
+        // 238°, C 0.078, on the secondary) is the rescued
+        // family's shaded tail — below the candidacy chroma
+        // bar, but the same family. It must follow the family
+        // to the primary, or the family's dim half renders in
+        // the secondary's register while its bright half takes
+        // the primary.
+        let theme = NoctaliaTheme {
+            secondary: Some([138, 79, 176]),
+            on_secondary: Some([240, 236, 255]),
+            tertiary: Some([157, 108, 198]),
+            on_tertiary: Some([240, 236, 255]),
+            ..purple_haze()
+        };
+        let pc = |l: f32, c: f32, hue: f32, weight: f32| {
+            let r = hue.to_radians();
+            PaletteColor {
+                lab: Oklab {
+                    l,
+                    a: c * r.cos(),
+                    b: c * r.sin(),
+                },
+                weight,
+            }
+        };
+        let clusters = vec![
+            pc(0.69, 0.123, 218.0, 0.024), // cyan core
+            pc(0.58, 0.105, 225.0, 0.022), // cyan core
+            pc(0.42, 0.078, 238.0, 0.039), // the shaded tail
+            pc(0.45, 0.161, 343.0, 0.048), // magenta (owner)
+            pc(0.65, 0.189, 351.0, 0.022), // magenta (owner)
+            pc(0.18, 0.051, 290.0, 0.292), // field
+            pc(0.24, 0.064, 304.0, 0.130), // field
+        ];
+        let assignments = assign_slots(&clusters, &theme);
+        assert_eq!(assignments[0], "primary");
+        assert_eq!(
+            assignments[2], "primary",
+            "the family's shaded tail was left on the secondary"
+        );
+        assert_eq!(assignments[3], "secondary", "the owner family moved");
+    }
+
+    #[test]
+    fn foreign_anchor_rotates_the_family_instead_of_adopting() {
+        // A foreign anchor under the rotation paint: the pixel
+        // keeps its own lightness, its hue lands on the
+        // target's, and its chroma scales by the anchors'
+        // ratio — a pale family member stays pale.
+        let src = rgb_to_oklab(&Rgb([40, 120, 190])); // lit blue
+        let tgt_rgb = Rgb([168, 224, 0]); // PH lime
+        let mut anchor = Anchor::new(src, Oklab::from_color(gamut_clamp(rgb_to_oklch(&tgt_rgb))));
+        assert!(anchor.foreign, "blue -> lime must read as foreign");
+        anchor.rotate_family = true;
+        let s = Oklch::from_color(src);
+        let t = rgb_to_oklch(&tgt_rgb);
+        let core = Oklch::from_color(anchor.candidate(&src));
+        assert!(
+            hue_dist(core.hue, t.hue) <= 2.0,
+            "core pixel did not land on the target hue"
+        );
+        assert!(
+            (core.chroma - t.chroma).abs() <= 0.01,
+            "core pixel did not take the target register: {} vs {}",
+            core.chroma,
+            t.chroma
+        );
+        assert!((core.l - s.l).abs() <= 0.001, "lightness moved");
+        // A pale member: half the cluster's chroma, lighter.
+        let pale = Oklab::from_color(Oklch {
+            l: s.l + 0.15,
+            chroma: s.chroma * 0.5,
+            hue: s.hue,
+        });
+        let got = Oklch::from_color(anchor.candidate(&pale));
+        assert!(
+            (got.chroma - t.chroma * 0.5).abs() <= 0.01,
+            "pale member did not stay pale: {} vs {}",
+            got.chroma,
+            t.chroma * 0.5
+        );
+        assert!((got.l - pale.l).abs() <= 0.001, "pale lightness moved");
     }
 
     #[test]

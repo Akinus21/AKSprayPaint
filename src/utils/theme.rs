@@ -119,7 +119,7 @@ pub fn read_theme() -> Result<(NoctaliaTheme, String), String> {
 /// that does not touch the transform still re-renders once per
 /// theme+source. A render costs about a second; silently serving
 /// a stale render forever costs correctness. Fail toward fresh.
-const RENDER_RULES_EPOCH: u32 = 5;
+const RENDER_RULES_EPOCH: u32 = 6;
 
 pub fn theme_hash(content: &str) -> String {
     theme_hash_with(content, RENDER_RULES_EPOCH, env!("CARGO_PKG_VERSION"))
