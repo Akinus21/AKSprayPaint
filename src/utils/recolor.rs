@@ -161,6 +161,46 @@
 //!    photograph's accents are not exempted — its clusters are
 //!    not regions, so nothing in it anchors outright within a
 //!    mode, the same protection as step 6's.
+//! 8. **The transform branches on the target's mode.** Steps 6–7
+//!    are the dark path, and they stand as they are: a flip into
+//!    a dark theme takes slot colors outright, and dark renders
+//!    are the reference behaviour. A flip into a LIGHT theme is
+//!    a different problem and takes a different pipeline. The
+//!    outright rule fails there because slot lightness is
+//!    mode-relative in a way the assignment cannot see: a slot
+//!    that is an ink under the outgoing dark theme can be the
+//!    ground itself under the incoming light one (Gruvbox
+//!    Light's on_primary IS its surface color — text on an olive
+//!    primary is cream), so linework parked on it takes the
+//!    ground's color outright and the picture's internal
+//!    contrast vanishes — silver detail on cream, the artwork
+//!    bleached to its accent stroke. The light path therefore
+//!    works ground-first, in the order the eye does: **the
+//!    ground is fixed first** (the theme's canonical surface,
+//!    taken outright by every field anchor — the one-ground
+//!    rule, now the foundation rather than an exception), and
+//!    **every other anchor is placed relative to that known
+//!    ground**: its lightness is its own source contrast — its
+//!    offset from the picture's own ground — restated against
+//!    the new ground, scaled by the ratio of the target's
+//!    ground-to-ink span to the source's contrast span, never
+//!    expanded, monotone in source lightness so no two clusters
+//!    cross or collapse (see `light_flip_directives`). Hue and
+//!    chroma still come from the cluster's slot; only lightness
+//!    is placed. Accents keep their identity when the palette
+//!    itself separates them from the ground at least as much as
+//!    the source separated them from its ground; an accent the
+//!    palette holds too close to the ground is placed at its
+//!    required separation instead. And a cluster with no hue
+//!    identity of its own that assignment parked on an accent
+//!    slot takes the ink family's hue at its placed lightness —
+//!    a structural tone keeps a structural color, so a tinted
+//!    shadow cannot wash a light ground with the accent. The
+//!    branch is the target's mode, judged from the scheme
+//!    itself (step 6's ground/ink reading): dark targets never
+//!    enter this path, and neither do photographs under `auto`
+//!    (they do not re-grade at all) or the `field` treatment
+//!    (a ground lift only — the detail was never re-graded).
 //!
 //! Failure modes this design replaces: absolute anchor mapping
 //! (v0.0.139) reassigned each pixel's lightness *from the palette*,
@@ -559,11 +599,13 @@ pub fn recolor_with_assignments(
     recolor_with_assignments_graded(input, clusters, assignments, target, Regrade::Off, verbose)
 }
 
-/// As `recolor_with_assignments`, with the outright-anchor rules
-/// under the given setting (steps 6–7 of the module docs): on a
-/// mode flip the anchors the setting designates re-grade (take
-/// their slot colors outright), and within a mode a graphic's
-/// accent-role anchors anchor to the palette's accent values.
+/// As `recolor_with_assignments`, with the re-grading rules
+/// under the given setting (steps 6–8 of the module docs): on a
+/// mode flip the anchors the setting designates re-grade — into
+/// a dark theme by taking their slot colors outright, into a
+/// light theme by ground-first placement — and within a mode a
+/// graphic's accent-role anchors anchor to the palette's accent
+/// values.
 pub fn recolor_with_assignments_graded(
     input: &RgbImage,
     clusters: &[PaletteColor],
@@ -586,20 +628,41 @@ pub fn recolor_with_assignments_graded(
     output
 }
 
-/// Decide, per cluster, whether its anchor takes the slot's theme
-/// color outright (rather than relighting) under the given setting,
-/// and whether a genuine mode-flip re-grade is in effect (the pin
-/// rule in `build_anchors` keys on the flip, not on outright
-/// anchors as such). Two distinct outright rules feed the plan:
+/// What one anchor does with its slot's theme color, decided by
+/// `regrade_plan`:
 ///
-/// - **Mode flip** (the image's mode and the target theme's mode
-///   disagree): the re-grade of step 6 — the plan designates which
-///   anchors re-grade, by the setting and the image kind.
-/// - **Accent anchoring** (step 7): within a mode, a graphic's
-///   accent-role anchors take their slot colors outright in any
-///   mode. `Off` opts out of both rules (its contract is literal:
-///   lightness is always preserved); `FieldOnly` is a flip
-///   treatment and adds no accent anchoring of its own.
+/// - `Relight`: the legacy rule — the theme color's hue and chroma
+///   at the source cluster's lightness (step 3).
+/// - `Outright`: the theme color verbatim — hue, chroma *and*
+///   lightness (the re-grade of step 6, the accent anchoring of
+///   step 7, and the light path's ground).
+/// - `Placed(l)`: the light path only (step 8) — the slot's hue
+///   and chroma at a lightness *placed relative to the target's
+///   ground*, computed from the source cluster's own contrast
+///   against the source ground.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AnchorDirective {
+    Relight,
+    Outright,
+    Placed(f32),
+}
+
+/// Decide, per cluster, what its anchor does with the slot's theme
+/// color under the given setting, and whether a genuine mode-flip
+/// re-grade is in effect (the pin rule in `build_anchors` keys on
+/// the flip, not on outright anchors as such). The rules:
+///
+/// - **Dark target, or no flip**: steps 6–7 as they always were —
+///   on a flip to a dark theme every designated anchor takes its
+///   slot color outright; within a mode only a graphic's accents
+///   anchor outright.
+/// - **Light target, flipped picture**: the light path (step 8) —
+///   the ground is fixed first and every other anchor is placed
+///   relative to it (`light_flip_directives`).
+///
+/// `Off` opts out of every rule (its contract is literal:
+/// lightness is always preserved); `FieldOnly` is a flip
+/// treatment and adds no accent anchoring of its own.
 fn regrade_plan(
     input: &RgbImage,
     clusters: &[PaletteColor],
@@ -607,8 +670,8 @@ fn regrade_plan(
     target: &NoctaliaTheme,
     regrade: Regrade,
     verbose: bool,
-) -> (Vec<bool>, bool) {
-    let none = vec![false; clusters.len()];
+) -> (Vec<AnchorDirective>, bool) {
+    let none = vec![AnchorDirective::Relight; clusters.len()];
     if regrade == Regrade::Off {
         return (none, false);
     }
@@ -620,12 +683,17 @@ fn regrade_plan(
         // A photograph's clusters are not regions, so its accents
         // keep the relight rule like everything else in it.
         if regrade != Regrade::FieldOnly && image_kind(input, clusters) == ImageKind::Graphic {
-            let plan: Vec<bool> = assignments
+            let plan: Vec<AnchorDirective> = assignments
                 .iter()
                 .zip(clusters.iter())
                 .map(|(slot, cluster)| {
-                    slot_role(slot) == SlotRole::Accent
+                    if slot_role(slot) == SlotRole::Accent
                         && Oklch::from_color(cluster.lab).chroma >= ACCENT_ANCHOR_MIN_CHROMA
+                    {
+                        AnchorDirective::Outright
+                    } else {
+                        AnchorDirective::Relight
+                    }
                 })
                 .collect();
             if verbose {
@@ -634,7 +702,9 @@ fn regrade_plan(
                      ({} of {} anchors take their slot colors outright)",
                     img_mode,
                     th_mode,
-                    plan.iter().filter(|&&g| g).count(),
+                    plan.iter()
+                        .filter(|&&d| d == AnchorDirective::Outright)
+                        .count(),
                     plan.len()
                 );
             }
@@ -679,9 +749,37 @@ fn regrade_plan(
         }
         Regrade::Off => unreachable!(),
     };
-    let plan: Vec<bool> = assignments
+    if !field_only && th_mode == ThemeMode::Light {
+        // The light path (step 8): a full re-grade into a light
+        // theme is ground-first placement, not outright slot
+        // colors. FieldOnly keeps the legacy treatment — it is a
+        // ground lift only, the detail was never re-graded.
+        let plan = light_flip_directives(clusters, assignments, target);
+        if verbose {
+            eprintln!(
+                "regrade: image {:?}, theme {:?} — mode flip; light path \
+                 (ground first, {} anchors placed relative to it, {} outright)",
+                img_mode,
+                th_mode,
+                plan.iter()
+                    .filter(|d| matches!(d, AnchorDirective::Placed(_)))
+                    .count(),
+                plan.iter()
+                    .filter(|&&d| d == AnchorDirective::Outright)
+                    .count(),
+            );
+        }
+        return (plan, true);
+    }
+    let plan: Vec<AnchorDirective> = assignments
         .iter()
-        .map(|slot| !field_only || slot_role(slot) == SlotRole::Field)
+        .map(|slot| {
+            if !field_only || slot_role(slot) == SlotRole::Field {
+                AnchorDirective::Outright
+            } else {
+                AnchorDirective::Relight
+            }
+        })
         .collect();
     if verbose {
         eprintln!(
@@ -693,11 +791,134 @@ fn regrade_plan(
             } else {
                 "full"
             },
-            plan.iter().filter(|&&g| g).count(),
+            plan.iter()
+                .filter(|&&d| d == AnchorDirective::Outright)
+                .count(),
             plan.len()
         );
     }
     (plan, true)
+}
+
+/// The light path's plan (step 8 of the module docs): place every
+/// anchor relative to the target's ground, which is fixed first.
+///
+/// The ground is the theme's canonical surface color, taken
+/// outright by every field-role anchor (the one-ground rule). The
+/// source ground is read from the picture's mass, not its
+/// slots: the heaviest field-role cluster when it carries real
+/// mass (at least half the dominant cluster's weight), otherwise
+/// the dominant cluster itself. It must NOT be read off the
+/// field-role clusters unconditionally: assignment is free to
+/// park the dominant mass on a non-field slot (under Gruvbox's
+/// dark anchor the emblem's field sits on on_primary, whose
+/// dark-theme color is a dark neutral), and the only field-role
+/// clusters may be minor mid-tones — taking one of those as the
+/// source ground inverts the placement and the real field lands
+/// above the new ground, bleached to white.
+/// Every other cluster's placement is its own contrast restated
+/// against the new ground:
+///
+///     placed_L = ground_L − (source_L − source_ground_L) × scale
+///     scale    = min(1, (ground_L − ink_L) / max_detail_offset)
+///
+/// where ink_L is the target's on_surface lightness and
+/// max_detail_offset is the largest source offset from the source
+/// ground among non-field clusters. The scale is derived from the
+/// source's own contrast span and the target's own ground-to-ink
+/// span: separation is preserved or compressed toward the ink,
+/// never expanded, and the map is monotone in source lightness,
+/// so clusters cannot cross or collapse onto each other — the
+/// fine detail a hair above the source ground lands a hair below
+/// the new one, at the same scaled distance the picture itself
+/// drew. Hue and chroma still come from the cluster's slot (in
+/// `build_anchors`); only lightness is placed.
+///
+/// Accent-role clusters with a genuine hue identity keep the
+/// palette's color outright when the palette itself separates
+/// that color from the ground at least as much as the source
+/// separated the cluster from its ground — identity is the
+/// palette's to give when it gives enough contrast. When it
+/// doesn't (a bright accent slot hovering just off a light
+/// ground), the accent is placed at its required separation with
+/// the slot's hue and chroma: placement is ground-relative, not
+/// source-absolute.
+fn light_flip_directives(
+    clusters: &[PaletteColor],
+    assignments: &[String],
+    target: &NoctaliaTheme,
+) -> Vec<AnchorDirective> {
+    let ground_tgt = rgb_to_oklab(&Rgb(target.surface)).l;
+    let ink_tgt = rgb_to_oklab(&Rgb(target.on_surface)).l;
+
+    // The picture's own ground (see the doc comment above): the
+    // heaviest field-role cluster when it carries real mass (at
+    // least half the dominant cluster's weight — the assignment
+    // found the field and the field is substantial); otherwise
+    // the dominant mass itself, whatever slot it holds.
+    let w_max = clusters.iter().map(|c| c.weight).fold(0.0f32, f32::max);
+    let ground_src = clusters
+        .iter()
+        .zip(assignments.iter())
+        .filter(|(c, slot)| slot_role(slot) == SlotRole::Field && c.weight >= 0.5 * w_max)
+        .max_by(|(a, _), (b, _)| a.weight.partial_cmp(&b.weight).unwrap())
+        .map(|(c, _)| c.lab.l)
+        .unwrap_or_else(|| {
+            clusters
+                .iter()
+                .max_by(|a, b| a.weight.partial_cmp(&b.weight).unwrap())
+                .map(|c| c.lab.l)
+                .unwrap_or(0.0)
+        });
+
+    let max_d = clusters
+        .iter()
+        .zip(assignments.iter())
+        .filter(|(_, slot)| slot_role(slot) != SlotRole::Field)
+        .map(|(c, _)| c.lab.l - ground_src)
+        .fold(0.0f32, f32::max);
+    let scale = if max_d > EPSILON {
+        ((ground_tgt - ink_tgt) / max_d).min(1.0)
+    } else {
+        0.0
+    };
+    let placed = |src_l: f32| (ground_tgt - (src_l - ground_src) * scale).clamp(0.0, 1.0);
+
+    clusters
+        .iter()
+        .zip(assignments.iter())
+        .map(|(cluster, slot)| {
+            let role = slot_role(slot);
+            if role == SlotRole::Field {
+                return AnchorDirective::Outright;
+            }
+            let chroma = Oklch::from_color(cluster.lab).chroma;
+            if role == SlotRole::Accent && chroma >= ACCENT_ANCHOR_MIN_CHROMA {
+                // Identity accent: the palette's color stands if
+                // it separates from the ground at least as much
+                // as the source separated this cluster from its
+                // ground (same side of the ground included);
+                // otherwise the accent is placed at the required
+                // separation with the slot's hue and chroma.
+                let slot_l = target
+                    .slot_rgb(slot)
+                    .map(|rgb| rgb_to_oklab(&Rgb(rgb)).l)
+                    .unwrap_or(ink_tgt);
+                let need = (cluster.lab.l - ground_src) * scale;
+                let have = ground_tgt - slot_l;
+                let outright = if need >= 0.0 {
+                    have >= need
+                } else {
+                    have <= need
+                };
+                if outright {
+                    return AnchorDirective::Outright;
+                }
+                return AnchorDirective::Placed(placed(cluster.lab.l));
+            }
+            AnchorDirective::Placed(placed(cluster.lab.l))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,7 +1406,7 @@ fn build_anchors(
     clusters: &[PaletteColor],
     assignments: &[String],
     target_theme: &NoctaliaTheme,
-    regrade: &[bool],
+    plan: &[AnchorDirective],
     flipped: bool,
     verbose: bool,
 ) -> Vec<Anchor> {
@@ -1207,17 +1428,45 @@ fn build_anchors(
         // mottles the new ground (invisible among dark targets,
         // glaring on a light one). The assigned slot itself is
         // untouched — only the graded target unifies.
-        let graded = regrade.get(i).copied().unwrap_or(false);
+        let directive = plan.get(i).copied().unwrap_or(AnchorDirective::Relight);
+        let graded = directive != AnchorDirective::Relight;
         let tgt_rgb = if graded && flipped && slot_role(slot) == SlotRole::Field {
             target_theme.surface
         } else {
             target_theme.slot_rgb(slot).unwrap_or(target_theme.primary)
         };
         let tgt = rgb_to_oklch(&Rgb(tgt_rgb));
-        let target = if graded {
-            Oklab::from_color(gamut_clamp(tgt))
-        } else {
-            relight_target(&tgt, cluster)
+        let target = match directive {
+            AnchorDirective::Outright => Oklab::from_color(gamut_clamp(tgt)),
+            AnchorDirective::Relight => relight_target(&tgt, cluster),
+            AnchorDirective::Placed(l) => {
+                // The light path (step 8): the slot's hue and
+                // chroma at the lightness the ground-relative
+                // placement computed. One exception: a cluster
+                // with no hue identity of its own (below the
+                // accent-anchoring chroma bar) that assignment
+                // parked on an accent slot takes the theme's ink
+                // hue and chroma instead — in the source it is a
+                // structural tone, and the accent slot's saturated
+                // color at ink depth would paint the picture's
+                // shading with the accent (measured: the emblem's
+                // tinted shadow cluster on Gruvbox's primary
+                // washed the disc interior green on the light
+                // switch). A structural tone keeps a structural
+                // color, placed.
+                let hc = if slot_role(slot) == SlotRole::Accent
+                    && src_lch.chroma < ACCENT_ANCHOR_MIN_CHROMA
+                {
+                    rgb_to_oklch(&Rgb(target_theme.on_surface))
+                } else {
+                    tgt
+                };
+                Oklab::from_color(gamut_clamp(Oklch {
+                    l,
+                    chroma: hc.chroma,
+                    hue: hc.hue,
+                }))
+            }
         };
         if verbose {
             eprintln!(
@@ -1227,7 +1476,9 @@ fn build_anchors(
                 src_lch.chroma,
                 src_lch.hue.into_positive_degrees(),
                 slot,
-                if graded && flipped {
+                if matches!(directive, AnchorDirective::Placed(_)) {
+                    "ground-placed"
+                } else if graded && flipped {
                     "re-graded"
                 } else if graded {
                     "accent-anchored"
@@ -2281,11 +2532,21 @@ mod tests {
             inlay.hue.into_positive_degrees(),
             prim.hue.into_positive_degrees()
         );
+        // Lightness: the light path (step 8) supersedes this
+        // test's original outright expectation. The inlay is the
+        // picture's widest-contrast accent (its offset from the
+        // field is the span), and Noctalia Light's primary
+        // separates from its ground by less than that — so the
+        // accent is placed at its source-relative separation,
+        // down at the ink, in the primary's hue. (Pre-0.0.151 it
+        // took the primary's lightness outright, ±0.18.)
+        let ink = rgb_to_oklch(&Rgb(theme.on_surface));
         assert!(
-            (inlay.l - prim.l).abs() <= 0.18,
-            "inlay did not take the primary's lightness register: {:.3} (primary {:.3})",
+            inlay.l <= prim.l - 0.10 && inlay.l >= ink.l - 0.02,
+            "inlay not placed by its source contrast: L {:.3} (primary {:.3}, ink {:.3})",
             inlay.l,
-            prim.l
+            prim.l,
+            ink.l
         );
 
         let legacy = recolor_with_assignments(&img, &clusters, &assignments, &theme, false);
@@ -2563,7 +2824,10 @@ mod tests {
         let (plan, flipped) =
             regrade_plan(&img, &clusters, &assignments, &theme, Regrade::Auto, false);
         assert!(!flipped);
-        assert_eq!(plan, vec![false, true]);
+        assert_eq!(
+            plan,
+            vec![AnchorDirective::Relight, AnchorDirective::Outright]
+        );
         let anchors = build_anchors(&clusters, &assignments, &theme, &plan, flipped, false);
         assert!(
             (anchors[0].tgt.l - shadow.lab.l).abs() <= 0.01,
@@ -2639,7 +2903,7 @@ mod tests {
         let img = block_image(&[[11, 7, 13], [40, 30, 50]], 8);
         let (plan, flipped) =
             regrade_plan(&img, &clusters, &assignments, &theme, Regrade::Full, false);
-        assert!(flipped && plan.iter().all(|&g| g));
+        assert!(flipped && plan.iter().all(|&d| d == AnchorDirective::Outright));
         let anchors = build_anchors(&clusters, &assignments, &theme, &plan, flipped, false);
         let ground = rgb_to_oklab(&Rgb(theme.surface));
         for a in &anchors[..2] {
@@ -2702,6 +2966,306 @@ mod tests {
             a.l,
             b.l,
             ground.l
+        );
+    }
+
+    /// Build a cluster from Oklch coordinates directly.
+    fn cluster(l: f32, c: f32, h: f32, w: f32) -> PaletteColor {
+        PaletteColor {
+            lab: Oklab::from_color(Oklch {
+                l,
+                chroma: c,
+                hue: OklabHue::from_degrees(h),
+            }),
+            weight: w,
+        }
+    }
+
+    /// A graphic image whose every pixel sits on a cluster color
+    /// (so the kind measurement reads Graphic), one block per
+    /// cluster.
+    fn graphic_of(clusters: &[PaletteColor]) -> RgbImage {
+        let rgbs: Vec<[u8; 3]> = clusters
+            .iter()
+            .map(|c| oklch_to_rgb(&gamut_clamp(Oklch::from_color(c.lab))).0)
+            .collect();
+        block_image(&rgbs, 8)
+    }
+
+    #[test]
+    fn light_flip_places_linework_relative_to_the_ground() {
+        // The Gruvbox washout, at the anchor level: silver
+        // linework assigned (under the outgoing dark theme) to
+        // on_primary — a slot whose Gruvbox Light color IS the
+        // ground (#fbf1c7, the text color on an olive primary).
+        // The outright rule painted the linework with the ground
+        // and the emblem bleached. The light path places it: its
+        // target lightness is its source contrast against the
+        // source ground, restated against the known light ground.
+        let clusters = vec![
+            cluster(0.158, 0.011, 294.0, 0.90),  // the field
+            cluster(0.770, 0.002, 283.0, 0.003), // silver linework
+            cluster(0.927, 0.002, 224.0, 0.001), // specular
+            cluster(0.638, 0.119, 124.0, 0.002), // the lime accent
+        ];
+        let assignments = vec![
+            "surface".to_string(),
+            "on_primary".to_string(),
+            "on_surface_variant".to_string(),
+            "primary".to_string(),
+        ];
+        let theme = gruvbox_light();
+        let img = graphic_of(&clusters);
+        let (plan, flipped) =
+            regrade_plan(&img, &clusters, &assignments, &theme, Regrade::Auto, false);
+        assert!(flipped);
+        assert_eq!(plan[0], AnchorDirective::Outright, "field is the ground");
+        assert!(
+            matches!(plan[1], AnchorDirective::Placed(_)),
+            "silver on the trap slot was not placed: {:?}",
+            plan[1]
+        );
+        let anchors = build_anchors(&clusters, &assignments, &theme, &plan, flipped, false);
+        let ground = rgb_to_oklab(&Rgb(theme.surface)).l;
+        let ink = rgb_to_oklab(&Rgb(theme.on_surface)).l;
+        // Silver: source offset 0.612 of a 0.769 span, target span
+        // 0.612 — placed ~0.47, far off the ground it used to
+        // take outright (0.956).
+        assert!(
+            ground - anchors[1].tgt.l >= 0.40,
+            "silver linework sits on the ground: L {:.3} (ground {:.3})",
+            anchors[1].tgt.l,
+            ground
+        );
+        assert!(
+            (anchors[1].tgt.l - 0.469).abs() <= 0.04,
+            "silver not placed by its source contrast: L {:.3}",
+            anchors[1].tgt.l
+        );
+        // The widest source contrast (the specular) reaches the
+        // theme's ink: the span maps onto the span.
+        assert!(
+            (anchors[2].tgt.l - ink).abs() <= 0.04,
+            "widest contrast did not reach the ink: L {:.3} (ink {:.3})",
+            anchors[2].tgt.l,
+            ink
+        );
+        // The accent: Gruvbox Light's primary separates from the
+        // ground by 0.30, less than the inlay's source-relative
+        // requirement (0.48 of span, scaled: 0.38), so it is
+        // placed at the required separation — darker than the
+        // slot's own lightness, hue intact.
+        assert!(
+            matches!(plan[3], AnchorDirective::Placed(_)),
+            "under-separated accent was not placed: {:?}",
+            plan[3]
+        );
+        let prim = rgb_to_oklch(&Rgb(theme.primary));
+        assert!(
+            anchors[3].tgt.l < prim.l - 0.05 && anchors[3].tgt.l > ink,
+            "accent not placed at its required separation: L {:.3} (slot {:.3})",
+            anchors[3].tgt.l,
+            prim.l
+        );
+        let placed_hue = Oklch::from_color(anchors[3].tgt).hue;
+        assert!(
+            hue_dist(placed_hue, prim.hue) <= 15.0,
+            "placed accent lost the slot's hue: {:.0}° vs {:.0}°",
+            placed_hue.into_positive_degrees(),
+            prim.hue.into_positive_degrees()
+        );
+    }
+
+    #[test]
+    fn light_flip_accent_keeps_the_palette_color_when_it_outseparates() {
+        // The other side of the accent rule: Noctalia Light's
+        // primary sits 0.43 below its ground, more than the
+        // inlay's source-relative requirement (0.36) — the
+        // palette itself gives enough contrast, so the accent
+        // keeps the palette's exact color (step 7's anchoring,
+        // honored on the light path).
+        let clusters = vec![
+            cluster(0.158, 0.011, 294.0, 0.90),
+            cluster(0.927, 0.002, 224.0, 0.001),
+            cluster(0.638, 0.119, 124.0, 0.002),
+        ];
+        let assignments = vec![
+            "surface".to_string(),
+            "on_surface_variant".to_string(),
+            "primary".to_string(),
+        ];
+        let theme = noctalia_light();
+        let img = graphic_of(&clusters);
+        let (plan, flipped) =
+            regrade_plan(&img, &clusters, &assignments, &theme, Regrade::Auto, false);
+        assert!(flipped);
+        assert_eq!(
+            plan[2],
+            AnchorDirective::Outright,
+            "accent whose palette color out-separates its requirement was placed"
+        );
+        let anchors = build_anchors(&clusters, &assignments, &theme, &plan, flipped, false);
+        let prim = rgb_to_oklch(&Rgb(theme.primary));
+        assert!(
+            (anchors[2].tgt.l - prim.l).abs() <= 0.01,
+            "accent did not keep the palette color: L {:.3} (slot {:.3})",
+            anchors[2].tgt.l,
+            prim.l
+        );
+    }
+
+    #[test]
+    fn light_flip_tinted_shadow_on_an_accent_slot_takes_no_accent_hue() {
+        // The Gruvbox green wash: a tinted *shadow* cluster (the
+        // emblem's purple shade, C 0.038 — no hue identity of its
+        // own) sat on Gruvbox's primary under the dark anchor.
+        // Placed on the light path it must take a structural
+        // color at its placed lightness (≈ the ground — its
+        // source offset from the field is ~0), not the primary's
+        // saturated green at ink depth.
+        let clusters = vec![
+            cluster(0.158, 0.011, 294.0, 0.90),
+            cluster(0.153, 0.038, 307.0, 0.034),
+            cluster(0.927, 0.002, 224.0, 0.001),
+        ];
+        let assignments = vec![
+            "surface".to_string(),
+            "primary".to_string(),
+            "on_surface_variant".to_string(),
+        ];
+        let theme = gruvbox_light();
+        let img = graphic_of(&clusters);
+        let (plan, flipped) =
+            regrade_plan(&img, &clusters, &assignments, &theme, Regrade::Auto, false);
+        assert!(flipped);
+        let anchors = build_anchors(&clusters, &assignments, &theme, &plan, flipped, false);
+        let t = Oklch::from_color(anchors[1].tgt);
+        assert!(
+            t.chroma <= 0.03,
+            "tinted shadow took the accent's chroma: C {:.3}",
+            t.chroma
+        );
+        assert!(
+            t.l >= 0.90,
+            "tinted shadow did not stay at the ground: L {:.3}",
+            t.l
+        );
+    }
+
+    #[test]
+    fn light_flip_fine_detail_keeps_its_separation() {
+        // The Purple Haze Light flourish failure, end to end: a
+        // silver disc face and the finer, slightly darker
+        // engraving on it — two neutral clusters a hair apart in
+        // the source (ΔL 0.07) — must still read as two tones on
+        // the light ground, at the scaled separation, not merge
+        // into one near-ground wash.
+        // A field-dominant layout (the field is ~7/8 of the
+        // picture, as in any real wallpaper — with equal blocks
+        // the weight-median would read the picture as light and
+        // no flip would engage at all).
+        let mut img = RgbImage::from_pixel(144, 96, Rgb([24, 22, 20]));
+        for y in 24..72 {
+            for x in 24..72 {
+                img.put_pixel(x, y, Rgb([200, 200, 205]));
+            }
+            for x in 96..120 {
+                img.put_pixel(x, y, Rgb([172, 172, 178]));
+            }
+        }
+        let clusters = extract_source_palette(&img);
+        // Assignments as the switch path carries them: derived
+        // under the outgoing dark theme.
+        let assignments = assign_slots(&clusters, &gruvbox());
+        let theme = gruvbox_light();
+        let out = recolor_with_assignments_graded(
+            &img,
+            &clusters,
+            &assignments,
+            &theme,
+            Regrade::Auto,
+            false,
+        );
+        let ground = rgb_to_oklch(&Rgb(theme.surface));
+        let face = rgb_to_oklch(&out.get_pixel(48, 48));
+        let flourish = rgb_to_oklch(&out.get_pixel(108, 48));
+        assert!(
+            ground.l - face.l >= 0.25 && ground.l - flourish.l >= 0.25,
+            "disc detail sits on the ground: face L {:.3}, flourish L {:.3} (ground {:.3})",
+            face.l,
+            flourish.l,
+            ground.l
+        );
+        assert!(
+            flourish.l - face.l >= 0.035,
+            "fine detail merged with its face: ΔL {:.3} (face {:.3}, flourish {:.3})",
+            flourish.l - face.l,
+            face.l,
+            flourish.l
+        );
+    }
+
+    #[test]
+    fn light_flip_grounds_on_the_dominant_mass_not_the_field_slots() {
+        // The emblem under Gruvbox's dark anchor: the dominant
+        // cluster (the field, 64% of the picture) sits on
+        // on_primary — a Line slot — and the only field-role
+        // clusters are minor mid-tones. Reading the source ground
+        // off the field slots would take a mid-tone as the
+        // ground, invert the placement, and bleach the real field
+        // to white above the new ground. The ground is the
+        // dominant mass, whatever slot it holds.
+        let clusters = vec![
+            cluster(0.126, 0.021, 316.0, 0.636), // the field, on a Line slot
+            cluster(0.512, 0.007, 314.0, 0.009), // minor field-role mid-tone
+            cluster(0.829, 0.001, 284.0, 0.024), // silver
+        ];
+        let assignments = vec![
+            "on_primary".to_string(),
+            "surface_variant".to_string(),
+            "on_surface_variant".to_string(),
+        ];
+        let theme = gruvbox_light();
+        let img = graphic_of(&clusters);
+        let (plan, flipped) =
+            regrade_plan(&img, &clusters, &assignments, &theme, Regrade::Auto, false);
+        assert!(flipped);
+        let anchors = build_anchors(&clusters, &assignments, &theme, &plan, flipped, false);
+        let ground = rgb_to_oklab(&Rgb(theme.surface)).l;
+        assert!(
+            (anchors[0].tgt.l - ground).abs() <= 0.02,
+            "dominant mass did not land on the ground: L {:.3} (ground {:.3})",
+            anchors[0].tgt.l,
+            ground
+        );
+        assert!(
+            ground - anchors[2].tgt.l >= 0.35,
+            "silver lost its separation: L {:.3} (ground {:.3})",
+            anchors[2].tgt.l,
+            ground
+        );
+    }
+
+    #[test]
+    fn dark_flip_still_takes_slots_outright() {
+        // The branch is the TARGET's mode: a flip into a dark
+        // theme keeps the legacy outright rule verbatim — the
+        // dark path is the reference behaviour and the light
+        // path must not leak into it.
+        let clusters = vec![
+            cluster(0.90, 0.010, 294.0, 0.60),
+            cluster(0.30, 0.005, 283.0, 0.40),
+        ];
+        let assignments = vec!["surface".to_string(), "on_surface".to_string()];
+        let theme = gruvbox();
+        let img = graphic_of(&clusters);
+        let (plan, flipped) =
+            regrade_plan(&img, &clusters, &assignments, &theme, Regrade::Auto, false);
+        assert!(flipped);
+        assert!(
+            plan.iter().all(|&d| d == AnchorDirective::Outright),
+            "dark flip left the outright rule: {:?}",
+            plan
         );
     }
 
